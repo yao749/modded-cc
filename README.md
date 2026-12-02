@@ -18,6 +18,32 @@
   <strong>简体中文</strong> · <a href="README.zh-Hant.md">繁體中文</a> · <a href="README.en.md">English</a> · <a href="README.ja.md">日本語</a>
 </p>
 
+---
+
+> ## ⚠️ 这是魔改版（modded-cc），不是作者本人的官方版本
+>
+> 本仓库是 **[finch-xu/cc-router](https://github.com/finch-xu/cc-router)** 的个人二次修改版，基于官方 **v7.2.0** 合并，
+> 与官方项目及作者无关，魔改部分的问题与责任由本仓库所有者自行承担。上方的官方文档、官网、社区链接均属于原作者项目。
+>
+> **魔改新增功能（官方版没有）：**
+>
+> - **能力池订阅**：新增 5 个能力分类虚拟模型 `model-vision` / `model-llm` / `model-multimodal` / `model-speech` / `model-embedding`，
+>   每个池订阅可挂一条按能力分类的模型链（优先级排序），客户端按能力名直接调用；
+> - **池链调度**：顺序 / 轮询 / 会话亲和三种模式——轮询每订阅只试链首，顺序与亲和在一个订阅内整链 fallback；
+> - **自动获取并填充**：拉取上游模型列表后按能力自动推断分类、一键填进链里；
+> - **单模型测试 / 整链测试**：池编辑页与新建向导里逐个测试每个模型的连通性；
+> - **失败降级排序**：请求失败时自动把失败模型挪到链尾（池）或把失败订阅挪到队尾（经典四槽）；
+> - **分组隔离**：`routing_group` 把经典四槽订阅与池订阅完全隔离，互不污染路由与页面；
+> - **池订阅定时开关**：按星期/时段窗口启停池订阅，窗口外不参与调度；
+> - **实时路由双视图**：新版（流量拓扑）与魔改经典版（静态路由图 + 接入信息 + 虚拟模型映射）一键切换；
+> - 以及 Retry-After 冷却提示透传等细节修复。
+>
+> **同时合并了官方 v7.2.0 的全部内容**：插件系统、AgentMonitor 会话监控、新版实时路由 UI、receipts 小票主题、自定义虚拟模型等。
+>
+> **重要：本项目的内置自动更新指向官方仓库，点击更新会被官方版覆盖、丢失全部魔改功能，请勿更新。**
+>
+> ---
+
 <p align="center">
   <a href="https://ccrouter.app/docs/" target="_blank" rel="noopener">📖 中文文档</a> ·
   <a href="https://ccrouter.app/en/docs/" target="_blank" rel="noopener">📖 English Docs</a> ·
