@@ -22,8 +22,10 @@
 
 > ## ⚠️ 这是魔改版（modded-cc），不是作者本人的官方版本
 >
-> 本仓库是 **[finch-xu/cc-router](https://github.com/finch-xu/cc-router)** 的个人二次修改版，基于官方 **v7.2.0** 合并，
-> 与官方项目及作者无关，魔改部分的问题与责任由本仓库所有者自行承担。上方的官方文档、官网、社区链接均属于原作者项目。
+> 原作者：**[@finch-xu](https://github.com/finch-xu)** · 官方仓库：**[finch-xu/cc-router](https://github.com/finch-xu/cc-router)** · 官网：**[ccrouter.app](https://ccrouter.app)**
+>
+> 本仓库是基于官方 **v7.2.0** 的个人二次修改版，与官方项目及作者无关，魔改部分的问题与责任由本仓库所有者自行承担。
+> 上方的官方文档、官网、社区链接均属于原作者项目，请支持原作者。
 >
 > **魔改新增功能（官方版没有）：**
 >
