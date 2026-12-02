@@ -1,5 +1,12 @@
+import { CustomVirtualModels } from "@/components/virtual-models/CustomVirtualModels";
 import { useMemo, useState } from "react";
-import { Check, Copy, Plus, Search } from "lucide-react";
+import { Link, useLocation, useSearchParams } from "react-router";
+import { Check, Layers, Plus, Search, SlidersHorizontal } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
+import { api } from "@/api/tauri";
+import { PoolParadigmCard } from "@/components/PoolParadigmCard";
+import { SortableSubscriptionList } from "@/components/SortableSubscriptionList";
+import "@/components/virtual-models/custom-models.css";
 import {
   Dialog,
   DialogContent,
@@ -8,19 +15,22 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { StatusBadge } from "@/components/StatusBadge";
-import { PoolParadigmCard } from "@/components/PoolParadigmCard";
 import { ProviderLogo } from "@/components/ProviderLogo";
-import { SortableSubscriptionList } from "@/components/SortableSubscriptionList";
 import { StarPrompt } from "@/components/StarPrompt";
+import { ViewTimeBar } from "@/components/schedule/ViewTimeBar";
+import { VmRouteMap } from "@/components/schedule/VmRouteMap";
+import { buildRouteMap, pageModelColors, type RouteMapData } from "@/components/schedule/routeMap";
+import { useHostClock } from "@/hooks/useHostClock";
 import { useSubscriptions } from "@/hooks/useSubscriptions";
-import { useProxyStatus, useSettings } from "@/hooks/useSettings";
-import { useVirtualModels, useUpdateVirtualModel } from "@/hooks/useVirtualModels";
+import { useCustomVirtualModels, useVirtualModels, useUpdateVirtualModel } from "@/hooks/useVirtualModels";
 import { isAnthropicPassthrough } from "@/lib/authTypes";
+import type { ModelColor } from "@/lib/modelColor";
+import { hhmm, isNowSelection, type WallClock } from "@/lib/slotSchedule";
+import { slotNow, slotNowText } from "@/lib/slotNow";
 import { customProviderLabel } from "@/lib/providerLabels";
 import { providerName as localProviderName } from "@/lib/providerText";
-import { VM_META, VM_ORDER, CAPABILITY_NAMES, isJev, jevModelOf, vmAccepts, vmNameToSlot } from "@/lib/virtualModels";
-import { runtime } from "@/runtime";
-import { useT } from "@/i18n";
+import { VM_META, VM_ORDER, POOL_VM_ORDER, CAPABILITY_NAMES, isJev, jevModelOf, vmAccepts, vmNameToSlot } from "@/lib/virtualModels";
+import { useT, type TFunction } from "@/i18n";
 import type {
   RoutingMode,
   SubscriptionDto,
@@ -29,104 +39,169 @@ import type {
   VirtualModelName,
 } from "@/types";
 
+const MODES: RoutingMode[] = ["sequential", "round_robin", "sticky"];
+
 export function VirtualModelsPage() {
   const { t } = useT();
-  const subs = useSubscriptions();
+  const [params, setParams] = useSearchParams();
+  const location = useLocation();
+  // 池模式: /pool/models 与经典 /virtual-models 共用同一套卡片骨架, 但数据源与卡片内容不同。
+  const poolMode = location.pathname.startsWith("/pool/models");
+  const custom = !poolMode && params.get("tab") === "custom";
+  const setCustom = (next: boolean) =>
+    setParams((current) => {
+      const out = new URLSearchParams(current);
+      if (next) out.set("tab", "custom");
+      else out.delete("tab");
+      return out;
+    }, { replace: true });
+  const customModels = useCustomVirtualModels();
+  const subs = useSubscriptions(poolMode ? "pool" : "classic");
   const vms = useVirtualModels();
-  // 路由模式决定这页只展示哪一套虚拟模型 (后端 list_virtual_models 已按模式过滤)
-  const settingsQuery = useSettings();
-  const poolMode = (settingsQuery.data?.routing_mode ?? "slots") === "pool";
+  const clock = useHostClock();
+  // null = 跟随宿主机此刻; 选过星期 / 滑块后固定在所选时刻
+  const [selected, setSelected] = useState<WallClock | null>(null);
+  const isNow = isNowSelection(selected, clock ?? null);
+  const base = selected ?? clock;
+  const weekday = base?.weekday;
+  const minute = base?.minute;
+  // 只在星期 / 分钟变化时换新对象: 路由图按 at 记忆化, 宿主机时钟每 30 秒的重渲染不必重算
+  const at = useMemo<WallClock | null>(
+    () => (weekday === undefined || minute === undefined ? null : { weekday, minute }),
+    [weekday, minute],
+  );
 
   const subsMap = useMemo(() => {
     const m = new Map<string, SubscriptionDto>();
     subs.data?.forEach((s) => m.set(s.id, s));
     return m;
   }, [subs.data]);
+  // 订阅列表没到时 subsMap 为空, 此时建图会把每个模型都画成「没有可用订阅」: 当作加载中
+  const subsReady = subs.data !== undefined;
 
-  // 经典页只呈现四槽体系: 能力分类名 (model-llm 等) 属于池门户, 不在这里出现。
-  // pool 模式下本页自然为空 → 显示未生效提示 (ModeBanner 也会警示)。
-  const orderedVms = useMemo<VirtualModelDto[]>(
-    () =>
-      VM_ORDER.filter((n) => !CAPABILITY_NAMES.has(n))
-        .map((name) => vms.data?.find((v) => v.name === name))
-        .filter((v): v is VirtualModelDto => v !== undefined),
-    [vms.data],
-  );
+  // 池模式额外拉一次全部池条目, 用于在订阅行上显示该能力链的首个模型。
+  const pools = useQuery({
+    queryKey: ["model-pools"],
+    queryFn: () => api.listModelPools(),
+    enabled: poolMode,
+  });
+  const poolChainHead = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const e of pools.data ?? []) {
+      if (!e.enabled) continue;
+      const key = `${e.subscription_id}:${e.capability}`;
+      if (!m.has(key)) m.set(key, e.model_name);
+    }
+    return m;
+  }, [pools.data]);
+
+  const orderedVms = useMemo<VirtualModelDto[]>(() => {
+    const names = poolMode ? POOL_VM_ORDER : VM_ORDER.filter((n) => !CAPABILITY_NAMES.has(n));
+    return names
+      .map((name) => vms.data?.find((v) => v.name === name))
+      .filter((v): v is VirtualModelDto => v !== undefined);
+  }, [vms.data, poolMode]);
+  // 整页一张配色表: 同一模型在所有卡片里同色
+  const colors = useMemo(() => pageModelColors(orderedVms, subsMap), [orderedVms, subsMap]);
 
   return (
     <>
-      <div className="page-actions">
-        <div className="page-header" style={{ marginBottom: 0 }}>
-          <h1>{t("virtualModels.title")}</h1>
-          <div className="subtitle">
-            {poolMode ? (
-              t("virtualModels.poolSubtitle")
-            ) : (
-              <>
-                {t("virtualModels.subtitle1")}
-                <span className="mono" style={{ color: "var(--ink-2)" }}> model-fallback</span>
-                {t("virtualModels.subtitle2")}
-              </>
-            )}
-          </div>
-        </div>
-        {/* 手写批注: 指向下方可拖拽排序的订阅行 */}
-        <div className="hand-note" aria-hidden="true">
-          <span>{t("virtualModels.dragHint")}</span>
-          <svg viewBox="0 0 40 40" width="32" height="32">
-            <path d="M6 6 C 22 6, 32 14, 30 32 M23 26 L30 33 L36 25" />
-          </svg>
-        </div>
+      <div className="page-header vm-page-head">
+        <h1>{poolMode ? t("virtualModels.pool.title") : t("virtualModels.title")}</h1>
+        {poolMode && <div className="subtitle">{t("virtualModels.poolSubtitle")}</div>}
       </div>
 
-      <div className="slot-grid">
-        {orderedVms.length === 0 ? (
-          <div className="card section">
-            <div className="card-body text-sm text-muted-foreground">
-              {t("virtualModels.slotsNotActive")}
-            </div>
+      {!poolMode && (
+        <div className="vm-tabs-wrap">
+          <div className="vm-tabs" role="tablist" aria-label={t("virtualModels.title")}>
+            <button type="button" role="tab" aria-selected={!custom} onClick={() => setCustom(false)}>
+              <Layers size={17} aria-hidden />{t("virtualModels.tab.builtIn")}
+              <span className="n">{orderedVms.length || VM_ORDER.length}</span>
+            </button>
+            <button type="button" role="tab" aria-selected={custom} onClick={() => setCustom(true)}>
+              <SlidersHorizontal size={17} aria-hidden />{t("virtualModels.tab.custom")}
+              {customModels.data && <span className="n">{customModels.data.length}</span>}
+            </button>
           </div>
-        ) : (
-          orderedVms
-            .filter((vm) => !isJev(vm.name))
-            .map((vm) => (
-              <VirtualModelCard
-                key={vm.name}
-                vm={vm}
-                subsMap={subsMap}
-                allSubs={subs.data ?? []}
-              />
-            ))
+        </div>
+      )}
+
+      {custom ? <CustomVirtualModels subscriptions={subs.data ?? []} /> : <>
+        {!poolMode && (
+          <ViewTimeBar at={at} isNow={isNow} onPick={setSelected} onNow={() => setSelected(null)} />
         )}
 
-        {/* 池范式: 与四槽 / 决策并列的第 7 块, 排在 model-jev 上方 */}
-        <PoolParadigmCard />
+        {poolMode && <PoolParadigmCard />}
 
-        {orderedVms
-          .filter((vm) => isJev(vm.name))
-          .map((vm) => (
+        <div className="slot-grid">
+          {orderedVms.map((vm) => (
             <VirtualModelCard
               key={vm.name}
               vm={vm}
               subsMap={subsMap}
               allSubs={subs.data ?? []}
+              at={subsReady ? at : null}
+              isNow={isNow}
+              colors={colors}
+              poolMode={poolMode}
+              poolChainHead={poolChainHead}
             />
           ))}
-      </div>
+        </div>
+
+        {!poolMode && <RouteLegend />}
+      </>}
 
       <StarPrompt className="page-end" />
     </>
   );
 }
 
+/** 卡片头部一句话: 所选时刻请求会去哪。 */
+function summaryText(summary: RouteMapData["summary"], t: TFunction): string {
+  switch (summary.kind) {
+    case "none":
+      return t("schedule.map.summary.none");
+    case "first":
+      // fixed 行透传时没有模型名
+      return t("schedule.map.summary.first", {
+        sub: summary.sub ?? "",
+        model: summary.model ?? t("schedule.map.passthrough"),
+      });
+    case "rr":
+      return t("schedule.map.summary.rr", { n: summary.n ?? 0 });
+    case "sticky":
+      return t("schedule.map.summary.sticky", { n: summary.n ?? 0 });
+  }
+}
+
+/** 一周缺口的例子:「周六 08:00–24:00」。 */
+function gapExample(gap: NonNullable<RouteMapData["firstGap"]>, t: TFunction): string {
+  const day = t("schedule.day.one", { d: t(`schedule.wd.${gap.weekday}`) });
+  return `${day} ${hhmm(gap.from * 30)}–${hhmm(gap.to * 30)}`;
+}
+
 function VirtualModelCard({
   vm,
   subsMap,
   allSubs,
+  at,
+  isNow,
+  colors,
+  poolMode,
+  poolChainHead,
 }: {
   vm: VirtualModelDto;
   subsMap: Map<string, SubscriptionDto>;
   allSubs: SubscriptionDto[];
+  /** 所选时刻; null = 宿主机时钟或订阅列表还没取到 (显示加载中) */
+  at: WallClock | null;
+  isNow: boolean;
+  colors: Map<string, ModelColor>;
+  /** 能力池模式: 卡片下方用经典订阅列表展示池订阅顺序 */
+  poolMode: boolean;
+  /** `${subId}:${capability}` → 池链首个启用模型 */
+  poolChainHead: Map<string, string>;
 }) {
   const { t } = useT();
   const updateMut = useUpdateVirtualModel();
@@ -155,12 +230,26 @@ function VirtualModelCard({
       : vm.mode === "sticky"
         ? t("virtualModels.mode.stickyHint")
         : t("virtualModels.mode.sequentialHint");
-  // fallback 是第 5 个虚拟模型, 语义上与 4 个槽位并列而非同级, 通栏独占一行
+  // fallback 是第 5 个虚拟模型, 语义上与 4 个槽位并列而非同级, 投影换色区分
   const isFallback = vm.name === "model-fallback";
   const jev = isJev(vm.name);
+  // 图数据只算一次: 头部摘要 / 缺口提示与路由图共用
+  const data = useMemo(() => (at ? buildRouteMap(vm, subsMap, at, isNow) : null), [vm, subsMap, at, isNow]);
+  const cardClass = jev ? "slot-card wide jev" : isFallback ? "slot-card wide" : "slot-card";
+  // 还没绑任何订阅是待配置而非故障: 中性提示, 不报红 / 不提 503 缺口
+  const unbound = vm.subscription_ids.length === 0;
+  const summaryTone = !data
+    ? ""
+    : unbound
+      ? "empty"
+      : data.summary.kind === "none"
+        ? "none"
+        : data.summary.kind === "first"
+          ? "first"
+          : "pool";
 
   return (
-    <div className={jev ? "slot-card wide jev" : isFallback ? "slot-card wide" : "slot-card"}>
+    <div className={cardClass}>
       {jev && (
         <div className="jev-hangtag" aria-hidden="true">
           <span className="jev-hangtag-string" />
@@ -170,71 +259,111 @@ function VirtualModelCard({
           </span>
         </div>
       )}
-      <div className="slot-head compact">
+      <div className="slot-head compact vm-card-head">
         <div style={{ minWidth: 0 }}>
           <span className="slot-name">{vm.name}</span>
           <span className="slot-purpose">
             <strong>{t(meta.purposeKey)}</strong> · {t(meta.purposeEnKey)}
           </span>
         </div>
-        <div className="radio-group sm" title={modeHint}>
-          <button
-            className={vm.mode === "sequential" ? "on" : ""}
-            onClick={() => update("sequential", vm.subscription_ids)}
-            type="button"
-          >
-            {t("vm.mode.sequential")}
-          </button>
-          <button
-            className={vm.mode === "round_robin" ? "on" : ""}
-            onClick={() => update("round_robin", vm.subscription_ids)}
-            type="button"
-          >
-            {t("vm.mode.round_robin")}
-          </button>
-          <button
-            className={vm.mode === "sticky" ? "on" : ""}
-            onClick={() => update("sticky", vm.subscription_ids)}
-            type="button"
-          >
-            {t("vm.mode.sticky")}
-          </button>
+        <div className="radio-group sm" role="group" aria-label={t("virtualModels.mode.label")} title={modeHint}>
+          {MODES.map((m) => (
+            <button
+              key={m}
+              className={vm.mode === m ? "on" : ""}
+              aria-pressed={vm.mode === m}
+              onClick={() => update(m, vm.subscription_ids)}
+              type="button"
+            >
+              {t(`vm.mode.${m}`)}
+            </button>
+          ))}
         </div>
+        {!poolMode && data && (
+          <span className={`vm-summary ${summaryTone}`}>
+            {unbound ? t("schedule.map.summary.unbound") : summaryText(data.summary, t)}
+          </span>
+        )}
       </div>
 
-      <div className="slot-body">
-        <SortableSubscriptionList
-          subscriptionIds={vm.subscription_ids}
-          subscriptions={subsMap}
-          slot={slot}
-          vmName={vm.name}
-          onChange={onReorder}
+      {!poolMode && data && !unbound && data.gapHours > 0 && data.firstGap && (
+        <div className="vm-gap">
+          {t("schedule.map.gap", { n: data.gapHours, example: gapExample(data.firstGap, t), vm: vm.name })}
+        </div>
+      )}
+
+      {poolMode ? (
+        <div className="slot-body">
+          <SortableSubscriptionList
+            subscriptionIds={vm.subscription_ids}
+            subscriptions={subsMap}
+            slot={slot}
+            vmName={vm.name}
+            onChange={onReorder}
+            onRemove={onRemove}
+            modelFor={(sub) => {
+              if (!sub) return "?";
+              const cap = vm.name.replace(/^model-/, "");
+              return (
+                poolChainHead.get(`${sub.id}:${cap}`) ??
+                t("virtualModels.pool.notConfigured")
+              );
+            }}
+          />
+          <Link className="add-endpoint compact" to="/pool/subscriptions">
+            <Plus size={12} /> {t("virtualModels.pool.manage")}
+          </Link>
+        </div>
+      ) : at && data ? (
+        <VmRouteMap
+          vm={vm}
+          data={data}
+          at={at}
+          colors={colors}
+          onReorder={onReorder}
           onRemove={onRemove}
+          onAdd={() => setPickerOpen(true)}
         />
+      ) : (
+        <div className="field-hint">{t("common.loading")}</div>
+      )}
 
-        <button
-          className="add-endpoint compact"
-          onClick={() => setPickerOpen(true)}
-          type="button"
-        >
-          <Plus size={12} /> {t("virtualModels.addButtonShort")}
-        </button>
-        {jev && <JevAccessHint />}
-      </div>
+      {!poolMode && (
+        <AddSubscriptionDialog
+          open={pickerOpen}
+          onOpenChange={setPickerOpen}
+          existingIds={vm.subscription_ids}
+          allSubs={allSubs}
+          vmName={vm.name}
+          slot={slot}
+          isFallback={isFallback}
+          onConfirm={(ids) => {
+            addSubs(ids);
+            setPickerOpen(false);
+          }}
+        />
+      )}
+    </div>
+  );
+}
 
-      <AddSubscriptionDialog
-        open={pickerOpen}
-        onOpenChange={setPickerOpen}
-        existingIds={vm.subscription_ids}
-        allSubs={allSubs}
-        vmName={vm.name}
-        slot={slot}
-        isFallback={isFallback}
-        onConfirm={(ids) => {
-          addSubs(ids);
-          setPickerOpen(false);
-        }}
-      />
+/** 页面底部的线条图例 (与 VmRouteMap 的 .vrm-edge 同一套线型)。 */
+function RouteLegend() {
+  const { t } = useT();
+  const items: [string, string][] = [
+    ["first", "schedule.map.legend.first"],
+    ["backup", "schedule.map.legend.backup"],
+    ["join", "schedule.map.legend.join"],
+    ["off", "schedule.map.legend.off"],
+  ];
+  return (
+    <div className="vrm-legend" role="list" aria-label={t("schedule.map.legend.aria")}>
+      {items.map(([tone, key]) => (
+        <span key={tone} className="vrm-legend-item" role="listitem">
+          <span className={`vrm-legend-line ${tone}`} aria-hidden />
+          {t(key)}
+        </span>
+      ))}
     </div>
   );
 }
@@ -273,6 +402,7 @@ function AddSubscriptionDialog({
   onConfirm: (ids: string[]) => void;
 }) {
   const { t, locale } = useT();
+  const clock = useHostClock();
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState("");
   const candidates = allSubs.filter(
@@ -281,10 +411,10 @@ function AddSubscriptionDialog({
 
   const providerName = (sub: SubscriptionDto) =>
     customProviderLabel(sub.provider_id, t) ?? localProviderName(sub, locale);
-  // 与 SortableSubscriptionList 同一套规则: 加进来之后这条订阅在本卡片里实际会用的模型
+  // 与路由图同一套规则: 加进来之后这条订阅在本卡片里此刻实际会用的模型
   const modelFor = (sub: SubscriptionDto) => {
     if (isJev(vmName)) return jevModelOf(sub) ?? t("sortableSub.passthrough");
-    if (slot !== null) return sub.model_slots[slot] || "—";
+    if (slot !== null) return slotNowText(slotNow(sub, slot, clock), t);
     return sub.model_slots.fallback?.trim() || t("sortableSub.passthrough");
   };
 
@@ -418,44 +548,5 @@ function AddSubscriptionDialog({
         </DialogFooter>
       </DialogContent>
     </Dialog>
-  );
-}
-
-/**
- * jev 卡片底部的接入示例: 调用方是用户自己的代码, 没有 CC 那样现成的环境变量片段。
- * model 写虚拟名 model-jev, 后端按每条订阅的 Jev 槽 / 端点示例模型改写, 所以对任何上游都能直接用。
- */
-function JevAccessHint() {
-  const { t } = useT();
-  const status = useProxyStatus();
-  const [copied, setCopied] = useState(false);
-  const base = status.data?.base_url ?? "http://127.0.0.1:23456";
-  const curl = [
-    `curl ${base}/v1/systemone \\`,
-    `  -H "Content-Type: application/json" \\`,
-    `  -H "Authorization: Bearer <cc-router token>" \\`,
-    `  -d '{"model":"model-jev","state":"Hello World","questions":{"says_hello":{"type":"noul","instructions":"Does the state text contain a greeting?"}}}'`,
-  ].join("\n");
-  return (
-    <div className="jev-access">
-      <b>{t("virtualModels.jev.access")}</b>
-      <span className="mono">{base}/v1/systemone</span>
-      <span>{t("virtualModels.jev.keyHint")}</span>
-      <button
-        type="button"
-        className="jev-copy"
-        onClick={() => {
-          runtime
-            .copyText(curl)
-            .then(() => {
-              setCopied(true);
-              setTimeout(() => setCopied(false), 1500);
-            })
-            .catch(() => {});
-        }}
-      >
-        <Copy size={11} /> {copied ? t("virtualModels.jev.copied") : t("virtualModels.jev.copyCurl")}
-      </button>
-    </div>
   );
 }

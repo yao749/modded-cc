@@ -44,11 +44,14 @@ export function useSubscriptionEventBridge() {
   }, [queryClient]);
 }
 
-export function useSubscriptions(group?: string) {
+export function useSubscriptions(group?: "classic" | "pool") {
   return useQuery({
-    queryKey: group ? [...SUBSCRIPTIONS_KEY, group] : SUBSCRIPTIONS_KEY,
-    queryFn: () => api.listSubscriptions(group),
+    queryKey: SUBSCRIPTIONS_KEY,
+    queryFn: () => api.listSubscriptions(),
     refetchInterval: 10_000,
+    select: group
+      ? (rows) => rows.filter((s) => (s.routing_group ?? "classic") === group)
+      : undefined,
   });
 }
 
@@ -56,6 +59,14 @@ export function useCreateSubscription() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (input: CreateSubscriptionInput) => api.createSubscription(input),
+    onSuccess: () => invalidateSubscriptions(queryClient),
+  });
+}
+
+export function useCloneSubscription() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, name }: { id: string; name: string }) => api.cloneSubscription(id, name),
     onSuccess: () => invalidateSubscriptions(queryClient),
   });
 }

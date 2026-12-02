@@ -9,6 +9,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
+use crate::subscription::header_policy::HeaderPolicy;
 use crate::provider::model::{
     AuthHeaderFormat, AuthType, EndpointProtocol, ModelDiscovery, SystemoneWire,
 };
@@ -189,7 +190,7 @@ pub struct CreateSubscriptionInput {
     pub api_key: String,
     pub model_slots: ModelSlots,
     pub source: CreateSource,
-    /// 订阅所属组: "classic" (四槽分发) 或 "pool" (能力池分发). 缺省走 "classic".
+    /// 路由分组: classic (默认) / pool. 池订阅创建向导传 "pool".
     #[serde(default)]
     pub routing_group: Option<String>,
     // 刻意不含 slot_efforts: 新建订阅一律全 auto (DB 列 DEFAULT '{}'), 用户创建后进编辑页再设。
@@ -246,9 +247,11 @@ pub struct SubscriptionPatch {
     /// 每槽位 reasoning effort 覆盖. 整块替换 (与 model_slots 一致, 无 per-slot patch)。
     /// 字段缺失 = auto, 即透传客户端请求携带的 effort。
     pub slot_efforts: Option<SlotEfforts>,
-    /// 「透传客户端请求头」开关。仅 Anthropic 透传路径 (auth_type=api_key) 消费;
+    /// 客户端请求头透传策略。仅 Anthropic 透传路径 (auth_type=api_key) 消费;
     /// 内置/自定义订阅均可改 (不属于 connection 信息)。
-    pub forward_client_headers: Option<bool>,
+    pub header_policy: Option<HeaderPolicy>,
+    /// 用户自定义出站头, 整块替换。内置/自定义订阅均可改, yaml 重拍不覆盖。
+    pub extra_headers: Option<BTreeMap<String, String>>,
     /// 内置订阅: 切到同 provider 的另一个 endpoint, 后端 re-snapshot base_url/messages_path。
     /// 自定义订阅传该字段会被拒绝。
     pub endpoint_id: Option<String>,
@@ -257,6 +260,9 @@ pub struct SubscriptionPatch {
     pub url_params: Option<BTreeMap<String, String>>,
     /// 自定义订阅: 改连接信息。内置订阅传该字段会被拒绝。
     pub connection: Option<ConnectionPatch>,
+    /// 包月 / 按量 (只影响计价插件的费用口径)
+    #[serde(default)]
+    pub billing: Option<crate::subscription::model::Billing>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -304,7 +310,8 @@ async fn collect_references(state: &AppState) -> std::collections::HashMap<Uuid,
     let mut out: std::collections::HashMap<Uuid, Vec<String>> = std::collections::HashMap::new();
     let vms = state.virtual_models.read().await;
     for vm in vms.values() {
-        for sub_id in &vm.subscription_ids {
+        // 自定义模型里同一订阅可绑多次, 引用方只列一次。
+        for sub_id in &vm.unique_subscription_ids() {
             out.entry(*sub_id)
                 .or_default()
                 .push(vm.name.as_str().to_string());
@@ -314,30 +321,14 @@ async fn collect_references(state: &AppState) -> std::collections::HashMap<Uuid,
 }
 
 #[tauri::command]
-pub async fn list_subscriptions(
-    state: State<'_, AppState>,
-    group: Option<String>,
-) -> AppResult<Vec<SubscriptionDto>> {
+pub async fn list_subscriptions(state: State<'_, AppState>) -> AppResult<Vec<SubscriptionDto>> {
     let refs = collect_references(&state).await;
     let subs = state.subscriptions.read().await;
     let mut out = Vec::with_capacity(subs.len());
     for (id, rt) in subs.iter() {
         let guard = rt.read().await;
-        // 按路由组隔离: classic 与 pool 互不可见, 同一个订阅只属于一个组。
-        // group 为空时返回全部 (统计/日志/虚拟模型等需要全量视图)。
-        if let Some(want) = group.as_deref() {
-            // 历史/异常空值一律视为 classic, 避免该订阅在两个列表里都消失
-            let actual = if guard.row.routing_group.is_empty() {
-                "classic"
-            } else {
-                guard.row.routing_group.as_str()
-            };
-            if actual != want {
-                continue;
-            }
-        }
         let referenced = refs.get(id).cloned().unwrap_or_default();
-        out.push(SubscriptionDto::from_runtime(&guard, referenced, &state.providers));
+        out.push(SubscriptionDto::from_runtime(&guard, referenced, &state.providers()));
     }
     out.sort_by(|a, b| a.display_name.cmp(&b.display_name));
     Ok(out)
@@ -355,7 +346,7 @@ pub async fn get_subscription(
         .get(&id)
         .ok_or_else(|| AppError::SubscriptionNotFound(id.to_string()))?;
     let guard = rt.read().await;
-    Ok(SubscriptionDto::from_runtime(&guard, referenced, &state.providers))
+    Ok(SubscriptionDto::from_runtime(&guard, referenced, &state.providers()))
 }
 
 #[tauri::command]
@@ -373,10 +364,13 @@ pub async fn create_subscription(
             endpoint_id,
             url_params,
         } => {
-            let provider = state
-                .providers
+            let registry = state.providers();
+            let provider = registry
                 .get(&provider_id)
                 .ok_or_else(|| AppError::ProviderNotFound(provider_id.clone()))?;
+            if !registry.is_selectable(&provider_id) {
+                return Err(AppError::BadRequest("这个厂商插件已停用, 请先在插件页启用".into()));
+            }
             let endpoint = provider
                 .endpoint(&endpoint_id)
                 .ok_or_else(|| AppError::EndpointNotFound(endpoint_id.clone()))?;
@@ -393,6 +387,7 @@ pub async fn create_subscription(
                 model_slots: input.model_slots,
                 slot_efforts: SlotEfforts::default(),
                 slot_schedules: Default::default(),
+                billing: Default::default(),
                 token_quotas: TokenQuotas::default(),
                 enabled: true,
                 is_auth_failed: false,
@@ -405,7 +400,8 @@ pub async fn create_subscription(
                 auth_header_format: provider.auth.header_format.clone(),
                 required_headers: snap.required_headers,
                 forward_headers: provider.forward_headers.clone(),
-                forward_client_headers: false,
+                header_policy: HeaderPolicy::default_for_provider(&provider_id),
+                extra_headers: BTreeMap::new(),
                 endpoint_protocol: snap.endpoint_protocol,
                 url_params: snap.url_params,
                 systemone_wire: snap.systemone_wire,
@@ -458,6 +454,7 @@ pub async fn create_subscription(
                 model_slots,
                 slot_efforts: SlotEfforts::default(),
                 slot_schedules: Default::default(),
+                billing: Default::default(),
                 token_quotas: TokenQuotas::default(),
                 enabled: true,
                 is_auth_failed: false,
@@ -470,7 +467,8 @@ pub async fn create_subscription(
                 auth_header_format,
                 required_headers: BTreeMap::new(),
                 forward_headers: Vec::new(),
-                forward_client_headers: false,
+                header_policy: HeaderPolicy::none(),
+                extra_headers: BTreeMap::new(),
                 endpoint_protocol: profile.endpoint_protocol,
                 url_params: BTreeMap::new(),
                 systemone_wire: SystemoneWire::Standard,
@@ -485,6 +483,47 @@ pub async fn create_subscription(
         }
     };
 
+    insert_subscription(&state, row).await
+}
+
+#[tauri::command]
+pub async fn clone_subscription(
+    state: State<'_, AppState>,
+    id: String,
+    display_name: String,
+) -> AppResult<SubscriptionDto> {
+    let id = Uuid::parse_str(&id).map_err(|_| AppError::BadRequest("Invalid subscription ID".into()))?;
+    let display_name = display_name.trim();
+    if display_name.is_empty() || display_name.chars().count() > 80 {
+        return Err(AppError::BadRequest("Enter a subscription name of 1–80 characters".into()));
+    }
+    let source = state.subscriptions.read().await.get(&id).cloned()
+        .ok_or_else(|| AppError::SubscriptionNotFound(id.to_string()))?;
+    let row = duplicate_subscription_row(&source.read().await.row, display_name, Utc::now())?;
+    insert_subscription(&state, row).await
+}
+
+fn duplicate_subscription_row(
+    source: &SubscriptionRow,
+    display_name: &str,
+    now: chrono::DateTime<Utc>,
+) -> AppResult<SubscriptionRow> {
+    let mut row = source.clone();
+    if matches!(row.auth_type, AuthType::ChatgptOauth | AuthType::KiroOauth) {
+        return Err(AppError::BadRequest("OAuth subscriptions require separate authorization".into()));
+    }
+    row.id = Uuid::new_v4();
+    row.display_name = display_name.to_owned();
+    row.created_at = now;
+    row.updated_at = now;
+    row.oauth_metadata = OAuthMetadata::default();
+    row.is_auth_failed = false;
+    row.last_error_message = None;
+    Ok(row)
+}
+
+async fn insert_subscription(state: &AppState, row: SubscriptionRow) -> AppResult<SubscriptionDto> {
+    let id = row.id;
     store::insert(&state.db, &row).await?;
 
     let rt = Arc::new(RwLock::new(SubscriptionRuntime::from_row(row)));
@@ -494,7 +533,7 @@ pub async fn create_subscription(
     }
 
     let guard = rt.read().await;
-    Ok(SubscriptionDto::from_runtime(&guard, vec![], &state.providers))
+    Ok(SubscriptionDto::from_runtime(&guard, vec![], &state.providers()))
 }
 
 #[tauri::command]
@@ -512,6 +551,22 @@ pub async fn update_subscription(
     };
 
     // 先做所有校验/反查 (不持锁), 失败时不会留下半应用的内存修改。
+    if let Some(p) = patch.header_policy.as_ref() {
+        p.validate().map_err(AppError::BadRequest)?;
+    }
+    if let Some(extra) = patch.extra_headers.as_ref() {
+        // 鉴权头名: connection patch 改了就按新值比 (与 required_headers 校验口径一致)。
+        let (auth_name, auth_type) = {
+            let g = rt.read().await;
+            (g.row.auth_header_name.clone(), g.row.auth_type)
+        };
+        let auth_name = patch
+            .connection
+            .as_ref()
+            .and_then(|c| c.auth_header_name.clone())
+            .unwrap_or(auth_name);
+        validate_extra_headers(extra, &auth_name, auth_type)?;
+    }
     if (patch.endpoint_id.is_some() || patch.url_params.is_some()) && patch.connection.is_some() {
         return Err(AppError::BadRequest(
             "endpoint_id / url_params 与 connection patch 不能同时存在".into(),
@@ -536,8 +591,8 @@ pub async fn update_subscription(
                 "自定义订阅不支持切 endpoint / url_params, 请用 connection patch 改连接信息".into(),
             ));
         }
-        let provider = state
-            .providers
+        let registry = state.providers();
+        let provider = registry
             .get(&provider_id)
             .ok_or_else(|| AppError::ProviderNotFound(provider_id.clone()))?;
         let endpoint_id = patch.endpoint_id.clone().unwrap_or(current_endpoint);
@@ -602,8 +657,14 @@ pub async fn update_subscription(
         if let Some(efforts) = patch.slot_efforts {
             guard.row.slot_efforts = efforts;
         }
-        if let Some(v) = patch.forward_client_headers {
-            guard.row.forward_client_headers = v;
+        if let Some(v) = patch.header_policy {
+            guard.row.header_policy = v;
+        }
+        if let Some(v) = patch.extra_headers {
+            guard.row.extra_headers = v;
+        }
+        if let Some(v) = patch.billing {
+            guard.row.billing = v;
         }
         if let Some((eid, snap)) = resnapshot {
             guard.row.endpoint_id = eid;
@@ -647,7 +708,66 @@ pub async fn update_subscription(
     let refs = collect_references(&state).await;
     let guard = rt.read().await;
     let referenced = refs.get(&id).cloned().unwrap_or_default();
-    Ok(SubscriptionDto::from_runtime(&guard, referenced, &state.providers))
+    Ok(SubscriptionDto::from_runtime(&guard, referenced, &state.providers()))
+}
+
+/// 预览「按新描述重建连接」: 用当前注册表里的厂商描述重算连接快照, 列出与现有快照的差异。
+#[tauri::command]
+pub async fn preview_subscription_rebuild(
+    state: State<'_, AppState>,
+    id: String,
+) -> AppResult<crate::subscription::rebuild::RebuildPreview> {
+    let id = Uuid::parse_str(&id).map_err(|_| AppError::BadRequest("无效 id".into()))?;
+    let rt = state
+        .subscriptions
+        .read()
+        .await
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| AppError::SubscriptionNotFound(id.to_string()))?;
+    let guard = rt.read().await;
+    Ok(crate::subscription::rebuild::preview(&guard.row, &state.providers()))
+}
+
+/// 按当前厂商描述重建订阅的连接快照 (内置 yaml / 厂商插件更新后)。没有变化时原样返回。
+#[tauri::command]
+pub async fn rebuild_subscription_connection(state: State<'_, AppState>, id: String) -> AppResult<SubscriptionDto> {
+    use crate::subscription::rebuild::{self, BlockedReason};
+    let id = Uuid::parse_str(&id).map_err(|_| AppError::BadRequest("无效 id".into()))?;
+    let rt = state
+        .subscriptions
+        .read()
+        .await
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| AppError::SubscriptionNotFound(id.to_string()))?;
+    let registry = state.providers();
+    {
+        let mut guard = rt.write().await;
+        let (plan, changes) = rebuild::plan(&guard.row, &registry).map_err(|reason| {
+            AppError::BadRequest(
+                match reason {
+                    BlockedReason::UserDefined => "自定义订阅请直接编辑连接信息",
+                    BlockedReason::Oauth => "OAuth 订阅的连接由登录流程管理",
+                    BlockedReason::ProviderMissing => "找不到这个订阅的厂商 (插件可能已卸载)",
+                    BlockedReason::EndpointMissing => "新的厂商描述里没有这个端点了, 请改选端点",
+                    BlockedReason::ParamsInvalid => "订阅填写的参数不符合新的厂商描述, 请在编辑页重新填写",
+                    BlockedReason::AuthChanged => "新的厂商描述换了鉴权方式, 请新建订阅",
+                    BlockedReason::ProtocolChanged => "新的厂商描述换了端点协议, 请新建订阅",
+                }
+                .into(),
+            )
+        })?;
+        if !changes.is_empty() {
+            rebuild::apply(&mut guard.row, plan);
+            guard.row.updated_at = Utc::now();
+            store::update_row(&state.db, &guard.row).await?;
+        }
+    }
+    let refs = collect_references(&state).await;
+    let guard = rt.read().await;
+    let referenced = refs.get(&id).cloned().unwrap_or_default();
+    Ok(SubscriptionDto::from_runtime(&guard, referenced, &registry))
 }
 
 #[tauri::command]
@@ -688,6 +808,8 @@ pub async fn update_subscription_key(
 #[tauri::command]
 pub async fn delete_subscription(state: State<'_, AppState>, id: String) -> AppResult<()> {
     let id = Uuid::parse_str(&id).map_err(|_| AppError::BadRequest("无效 id".into()))?;
+    let _edit = state.route_edits.lock().await;
+    store::delete(&state.db, &id).await?;
     {
         let mut subs = state.subscriptions.write().await;
         subs.remove(&id);
@@ -695,11 +817,10 @@ pub async fn delete_subscription(state: State<'_, AppState>, id: String) -> AppR
     {
         let mut vms = state.virtual_models.write().await;
         for vm in vms.values_mut() {
-            vm.subscription_ids.retain(|x| *x != id);
+            vm.remove_subscription(&id);
         }
     }
     state.chatgpt_oauth.forget(id).await;
-    store::delete(&state.db, &id).await?;
     Ok(())
 }
 
@@ -756,7 +877,7 @@ pub async fn test_connection(
 
     // 选模型与带的思考强度用同一时刻, 不会一个按半点前、一个按半点后
     let clock = crate::subscription::schedule::WallClock::now();
-    let (model, slot) = match ping::pick_test_model_at(&row, clock) {
+    let (model, slot) = match ping::pick_bound_test_model_at(&state, &row, clock).await {
         Some(m) => m,
         None => {
             let note = ping::ProbeNote::NoTestModel;
@@ -866,366 +987,6 @@ pub async fn refresh_model_list(
         Err(e) => Ok(RefreshModelListResult::ManualFallback {
             reason: e.to_string(),
         }),
-    }
-}
-
-// ============== 能力分类模型池命令 ==============
-
-/// 能力分类模型池里单个模型的连通性测试结果 —— 用于逐行显示绿色勾/红色叉。
-#[derive(Debug, Clone, Serialize)]
-pub struct PoolTestItem {
-    pub model_name: String,
-    pub priority: i64,
-    pub enabled: bool,
-    pub ok: bool,
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub http_status: Option<u16>,
-}
-
-/// 批量测试某个能力分类下**所有模型**, 返回每个模型的连通性结果.
-/// 按 priority ASC 顺序依次 probe, 不中断 (一个失败继续下一个).
-/// 未启用的模型跳过 probe, 直接标记 enabled=false.
-/// 前端用这个结果在每行模型前显示绿色勾 (ok) / 红色叉 (fail) / 灰色 (未启用).
-///
-/// 与 `test_connection` 的区别: 后者用四槽选出的单个"代表模型"探测, 对池订阅会
-/// 拿一个未必在池里的模型 (例如 key 未开通的 qwen3.6-plus) 直接 403; 本命令严格
-/// 只测该分类池里列出的模型, 逐个给出可用性, 便于用户据此禁用不可用的模型。
-#[tauri::command]
-pub async fn test_pool_connection(
-    state: State<'_, AppState>,
-    id: String,
-    capability: String,
-) -> AppResult<Vec<PoolTestItem>> {
-    let id = Uuid::parse_str(&id).map_err(|_| AppError::BadRequest("无效 id".into()))?;
-    let rt = {
-        let subs = state.subscriptions.read().await;
-        subs.get(&id)
-            .cloned()
-            .ok_or_else(|| AppError::SubscriptionNotFound(id.to_string()))?
-    };
-    let row = {
-        let g = rt.read().await;
-        g.row.clone()
-    };
-
-    // 拉该分类下全部模型 (包括未启用的, 未启用也要返回给前端显示灰色)
-    let mut all = crate::subscription::store::load_model_pool(&state.db, id).await?;
-    all.retain(|e| e.capability == capability.as_str());
-    all.sort_by_key(|e| e.priority);
-
-    if all.is_empty() {
-        return Ok(vec![PoolTestItem {
-            model_name: "(空)".into(),
-            priority: 0,
-            enabled: false,
-            ok: false,
-            message: format!("该分类 ({capability}) 没有模型, 请先添加"),
-            http_status: None,
-        }]);
-    }
-
-    let mut results = Vec::with_capacity(all.len());
-    for entry in &all {
-        if !entry.enabled {
-            results.push(PoolTestItem {
-                model_name: entry.model_name.clone(),
-                priority: entry.priority,
-                enabled: false,
-                ok: false,
-                message: "未启用, 跳过测试".into(),
-                http_status: None,
-            });
-            continue;
-        }
-        let clock = crate::subscription::schedule::WallClock::now();
-        let probe = ping::probe_subscription(&state, &row, &entry.model_name, None, clock).await;
-        // 测试失败 = 这个模型当前不可用, 与调度失败同样处理: 就地降序到链尾,
-        // 下次请求不再从它开始 (手动测试也会改顺序, 这是有意的队列语义)。
-        let priority = if probe.ok {
-            entry.priority
-        } else {
-            crate::subscription::store::demote_pool_model(
-                &state.db,
-                id,
-                &capability,
-                &entry.model_name,
-            )
-            .await
-            .unwrap_or(entry.priority)
-        };
-        results.push(PoolTestItem {
-            model_name: entry.model_name.clone(),
-            priority,
-            enabled: true,
-            ok: probe.ok,
-            message: probe.message,
-            http_status: probe.http_status,
-        });
-    }
-    Ok(results)
-}
-
-/// 单个模型的连通性测试 (增量测试用): 前端逐个模型调用, 每测完一个立刻上色,
-/// 不必等整条链跑完才出结果。与 `test_pool_connection` 同源 (同一个
-/// `ping::probe_subscription`), 只是粒度到一行。
-#[tauri::command]
-pub async fn test_pool_model(
-    state: State<'_, AppState>,
-    id: String,
-    capability: String,
-    model_name: String,
-) -> AppResult<PoolTestItem> {
-    let id = Uuid::parse_str(&id).map_err(|_| AppError::BadRequest("无效 id".into()))?;
-    let rt = {
-        let subs = state.subscriptions.read().await;
-        subs.get(&id)
-            .cloned()
-            .ok_or_else(|| AppError::SubscriptionNotFound(id.to_string()))?
-    };
-    let row = {
-        let g = rt.read().await;
-        g.row.clone()
-    };
-
-    // 只测确实在这条能力链里的模型: 前端刚加、还没保存的行不该被当成"测试失败"
-    let entry = crate::subscription::store::load_model_pool(&state.db, id)
-        .await?
-        .into_iter()
-        .find(|e| e.capability == capability.as_str() && e.model_name == model_name);
-    let Some(entry) = entry else {
-        return Err(AppError::BadRequest(format!(
-            "模型 {model_name} 不在 {capability} 能力链里 (可能还没保存)"
-        )));
-    };
-
-    if !entry.enabled {
-        return Ok(PoolTestItem {
-            model_name,
-            priority: entry.priority,
-            enabled: false,
-            ok: false,
-            message: "未启用, 跳过测试".into(),
-            http_status: None,
-        });
-    }
-
-    let clock = crate::subscription::schedule::WallClock::now();
-    let probe = ping::probe_subscription(&state, &row, &model_name, None, clock).await;
-    // 测试失败 → 就地降序到链尾 (与调度失败同一套队列语义), 返回新 priority
-    // 供前端同步本地顺序; 成功则顺序不变。
-    let priority = if probe.ok {
-        entry.priority
-    } else {
-        crate::subscription::store::demote_pool_model(&state.db, id, &capability, &model_name)
-            .await
-            .unwrap_or(entry.priority)
-    };
-    Ok(PoolTestItem {
-        model_name,
-        priority,
-        enabled: true,
-        ok: probe.ok,
-        message: probe.message,
-        http_status: probe.http_status,
-    })
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct ModelPoolEntryDto {
-    pub id: String,
-    /// 前端会刻意剥离此字段 (外部 SaveModelPoolInput 已经带了 subscription_id),
-    /// 所以用 serde(default) 让 serde 反序列化时忽略缺失值 —— Rust handler 最终
-    /// 会用 input.subscription_id 覆盖这个字段, 不会留空.
-    #[serde(default)]
-    pub subscription_id: String,
-    pub capability: String,
-    pub model_name: String,
-    pub priority: i64,
-    pub enabled: bool,
-    #[serde(default)]
-    pub supported_inputs: Option<Vec<String>>,
-}
-
-impl From<crate::subscription::store::ModelPoolEntry> for ModelPoolEntryDto {
-    fn from(e: crate::subscription::store::ModelPoolEntry) -> Self {
-        Self {
-            id: e.id,
-            subscription_id: e.subscription_id.to_string(),
-            capability: e.capability,
-            model_name: e.model_name,
-            priority: e.priority,
-            enabled: e.enabled,
-            supported_inputs: e.supported_inputs,
-        }
-    }
-}
-
-#[tauri::command]
-pub async fn load_model_pool(
-    state: State<'_, AppState>,
-    subscription_id: String,
-) -> AppResult<Vec<ModelPoolEntryDto>> {
-    use std::str::FromStr;
-    let id = Uuid::from_str(&subscription_id)
-        .map_err(|e| AppError::BadRequest(format!("invalid uuid: {e}")))?;
-    let entries = crate::subscription::store::load_model_pool(&state.db, id).await?;
-    Ok(entries.into_iter().map(ModelPoolEntryDto::from).collect())
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct SaveModelPoolInput {
-    pub subscription_id: String,
-    pub entries: Vec<ModelPoolEntryDto>,
-}
-
-#[tauri::command]
-pub async fn save_model_pool(
-    state: State<'_, AppState>,
-    input: SaveModelPoolInput,
-) -> AppResult<()> {
-    use std::str::FromStr;
-    let id = Uuid::from_str(&input.subscription_id)
-        .map_err(|e| AppError::BadRequest(format!("invalid uuid: {e}")))?;
-    // 生成缺失的 id (前端可能新添加了 entry 但没生成 id)
-    let entries: Vec<crate::subscription::store::ModelPoolEntry> = input
-        .entries
-        .into_iter()
-        .map(|e| {
-            let real_id = if e.id.is_empty() {
-                Uuid::new_v4().to_string()
-            } else {
-                e.id
-            };
-            crate::subscription::store::ModelPoolEntry {
-                id: real_id,
-                subscription_id: id,
-                capability: e.capability,
-                model_name: e.model_name,
-                priority: e.priority,
-                enabled: e.enabled,
-                supported_inputs: e.supported_inputs,
-            }
-        })
-        .collect();
-    crate::subscription::store::save_model_pool(&state.db, id, &entries).await?;
-    // 池条目即接入: 按启用条目同步能力虚拟模型的绑定 (只动当前订阅)
-    sync_capability_bindings_from_pool(&state, id, &entries).await?;
-    Ok(())
-}
-
-/// 计算某个能力分类下, 当前订阅的绑定是否要变化。
-/// 返回 None = 无需变化; Some(ids) = 目标绑定列表 (含其他订阅, 保序)。
-///
-/// 池条目是池接入的唯一来源: 有 ≥1 条启用条目 → 绑定; 全部禁用/删除 → 解绑。
-/// 手动在虚拟模型页加的绑定会被下一次池保存覆盖 (± 语义只动当前订阅)。
-fn pool_binding_target(current: &[Uuid], sub_id: Uuid, has_enabled_entry: bool) -> Option<Vec<Uuid>> {
-    let present = current.contains(&sub_id);
-    if present == has_enabled_entry {
-        return None;
-    }
-    let mut ids = current.to_vec();
-    if has_enabled_entry {
-        ids.push(sub_id);
-    } else {
-        ids.retain(|x| *x != sub_id);
-    }
-    Some(ids)
-}
-
-/// 保存池条目后, 把 5 个能力虚拟模型的订阅绑定同步成「有条目的订阅」集合。
-/// 读锁取快照 → 无锁落库 → 写锁更新内存, 与 `update_virtual_model` 同序, 避免持锁 await。
-async fn sync_capability_bindings_from_pool(
-    state: &State<'_, AppState>,
-    sub_id: Uuid,
-    entries: &[crate::subscription::store::ModelPoolEntry],
-) -> AppResult<()> {
-    use crate::virtual_model::model::RoutingParadigm;
-    use crate::virtual_model::VirtualModelName;
-
-    // 1. 读快照, 算出每个能力名的目标绑定
-    let changes: Vec<(VirtualModelName, Vec<Uuid>)> = {
-        let guard = state.virtual_models.read().await;
-        let mut out = Vec::new();
-        for name in VirtualModelName::all() {
-            if name.paradigm() != RoutingParadigm::Pool {
-                continue;
-            }
-            let Some(capability) = name.capability() else {
-                continue;
-            };
-            let has_enabled = entries
-                .iter()
-                .any(|e| e.capability == capability.as_str() && e.enabled);
-            let Some(cfg) = guard.get(&name) else {
-                continue;
-            };
-            if let Some(ids) = pool_binding_target(&cfg.subscription_ids, sub_id, has_enabled) {
-                out.push((name, ids));
-            }
-        }
-        out
-    };
-
-    if changes.is_empty() {
-        return Ok(());
-    }
-
-    // 2. 落库 (不持锁)
-    for (name, ids) in &changes {
-        crate::virtual_model::store::save_bindings(&state.db, *name, ids).await?;
-    }
-
-    // 3. 更新内存表
-    let mut guard = state.virtual_models.write().await;
-    for (name, ids) in changes {
-        if let Some(cfg) = guard.get_mut(&name) {
-            cfg.subscription_ids = ids;
-            cfg.last_used_index = 0;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod pool_binding_sync_tests {
-    use super::pool_binding_target;
-    use uuid::Uuid;
-
-    #[test]
-    fn no_change_when_state_matches_entries() {
-        let a = Uuid::new_v4();
-        let b = Uuid::new_v4();
-        // 已绑定 + 有启用条目 → 不动
-        assert!(pool_binding_target(&[a, b], a, true).is_none());
-        // 未绑定 + 无启用条目 → 不动
-        assert!(pool_binding_target(&[a, b], Uuid::new_v4(), false).is_none());
-    }
-
-    #[test]
-    fn adds_sub_when_first_enabled_entry_appears() {
-        let a = Uuid::new_v4();
-        let b = Uuid::new_v4();
-        let ids = pool_binding_target(&[a], b, true).expect("应追加绑定");
-        assert_eq!(ids, vec![a, b], "追加在末尾, 其他订阅保序");
-    }
-
-    #[test]
-    fn removes_sub_when_all_entries_gone_or_disabled() {
-        let a = Uuid::new_v4();
-        let b = Uuid::new_v4();
-        let ids = pool_binding_target(&[a, b], a, false).expect("应解除绑定");
-        assert_eq!(ids, vec![b], "只摘当前订阅, 其余原样");
-    }
-
-    #[test]
-    fn only_touches_the_saved_subscription() {
-        let a = Uuid::new_v4();
-        let b = Uuid::new_v4();
-        let c = Uuid::new_v4();
-        // a 解绑不影响 b/c 的相对顺序
-        let ids = pool_binding_target(&[c, a, b], a, false).unwrap();
-        assert_eq!(ids, vec![c, b]);
     }
 }
 
@@ -1340,6 +1101,32 @@ pub async fn refresh_subscription_balance(
                 let mut guard = rt.write().await;
                 guard.balance_cache = Some(snapshot.clone());
             }
+            let low_entry = snapshot
+                .entries
+                .iter()
+                .find(|e| matches!(e.severity, crate::subscription::model::BalanceSeverity::Critical))
+                .or_else(|| {
+                    snapshot
+                        .entries
+                        .iter()
+                        .find(|e| matches!(e.severity, crate::subscription::model::BalanceSeverity::Low))
+                });
+            if let Some(entry) = low_entry {
+                let provider_name = if row.provider_display_name.is_empty() {
+                    row.provider_id.clone()
+                } else {
+                    row.provider_display_name.clone()
+                };
+                state
+                    .notify
+                    .emit(crate::notify::NotifyEvent::SubscriptionBalanceLow {
+                        subscription_id: row.id.to_string(),
+                        subscription_name: row.display_name.clone(),
+                        provider_name,
+                        remaining: entry.value_text.clone(),
+                        unit: entry.unit.clone(),
+                    });
+            }
             Ok(RefreshBalanceResult::Success {
                 snapshot,
                 fetched_at,
@@ -1392,6 +1179,37 @@ const MAX_REQUIRED_HEADERS: usize = 20;
 /// 校验自定义订阅的额外出站 header。`auth_header_name` 须传「patch 后生效的」鉴权头名。
 /// 用 reqwest::header::{HeaderName, HeaderValue} 解析 —— 与 dispatch 层七处注入点同类型,
 /// 保证校验通过的 header 不会在出站时被静默跳过 (dispatch 对非法项是 if let Ok 静默 skip)。
+/// Headers a translation dispatch sets itself for compliance / anti-abuse; user extra headers
+/// must not override them (see CLAUDE.md「UA + originator 策略」).
+fn dispatch_owned_headers(auth_type: AuthType) -> &'static [&'static str] {
+    use crate::oauth::chatgpt::{CHATGPT_ACCOUNT_ID_HEADER, CODEX_ORIGINATOR_HEADER};
+    use crate::oauth::kiro::{KIRO_AGENT_MODE_HEADER, KIRO_AMZ_UA_HEADER, KIRO_OPTOUT_HEADER};
+    match auth_type {
+        AuthType::ChatgptOauth => &[CODEX_ORIGINATOR_HEADER, "user-agent", CHATGPT_ACCOUNT_ID_HEADER, "openai-beta"],
+        AuthType::KiroOauth => &["user-agent", KIRO_AMZ_UA_HEADER, KIRO_OPTOUT_HEADER, KIRO_AGENT_MODE_HEADER],
+        _ => &[],
+    }
+}
+
+/// 校验用户自定义出站头 (`extra_headers`, 所有订阅可编辑)。在 `validate_required_headers`
+/// 的全部规则之上, 再拒绝该接入方式固定设置的合规头。
+pub(crate) fn validate_extra_headers(
+    headers: &BTreeMap<String, String>,
+    auth_header_name: &str,
+    auth_type: AuthType,
+) -> AppResult<()> {
+    validate_required_headers(headers, auth_header_name)?;
+    let owned = dispatch_owned_headers(auth_type);
+    for k in headers.keys() {
+        if owned.iter().any(|o| o.eq_ignore_ascii_case(k)) {
+            return Err(AppError::BadRequest(format!(
+                "header \"{k}\" 由该厂商的接入方式固定设置, 不能自定义"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_required_headers(
     headers: &BTreeMap<String, String>,
     auth_header_name: &str,
@@ -1495,7 +1313,7 @@ pub async fn update_token_quotas(
     store::update_row(&state.db, &row_snapshot).await?;
     let referenced_by = referenced_by_names(&state, &id).await;
     let guard = rt.read().await;
-    Ok(SubscriptionDto::from_runtime(&guard, referenced_by, &state.providers))
+    Ok(SubscriptionDto::from_runtime(&guard, referenced_by, &state.providers()))
 }
 
 /// Shared by `update_slot_schedules` and backup import so both reject the same rows. Takes the
@@ -1532,7 +1350,350 @@ pub async fn update_slot_schedules(
     store::update_row(&state.db, &row_snapshot).await?;
     let referenced_by = referenced_by_names(&state, &id).await;
     let guard = rt.read().await;
-    Ok(SubscriptionDto::from_runtime(&guard, referenced_by, &state.providers))
+    Ok(SubscriptionDto::from_runtime(&guard, referenced_by, &state.providers()))
+}
+
+// ============== 能力分类模型池命令 ==============
+
+/// 能力分类模型池里单个模型的连通性测试结果 —— 用于逐行显示绿色勾/红色叉。
+#[derive(Debug, Clone, Serialize)]
+pub struct PoolTestItem {
+    pub model_name: String,
+    pub priority: i64,
+    pub enabled: bool,
+    pub ok: bool,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+}
+
+/// 批量测试某个能力分类下**所有模型**, 返回每个模型的连通性结果.
+/// 按 priority ASC 顺序依次 probe, 不中断 (一个失败继续下一个).
+/// 未启用的模型跳过 probe, 直接标记 enabled=false.
+#[tauri::command]
+pub async fn test_pool_connection(
+    state: State<'_, AppState>,
+    id: String,
+    capability: String,
+) -> AppResult<Vec<PoolTestItem>> {
+    let id = Uuid::parse_str(&id).map_err(|_| AppError::BadRequest("无效 id".into()))?;
+    let rt = {
+        let subs = state.subscriptions.read().await;
+        subs.get(&id)
+            .cloned()
+            .ok_or_else(|| AppError::SubscriptionNotFound(id.to_string()))?
+    };
+    let row = {
+        let g = rt.read().await;
+        g.row.clone()
+    };
+
+    // 拉该分类下全部模型 (包括未启用的, 未启用也要返回给前端显示灰色)
+    let mut all = crate::subscription::store::load_model_pool(&state.db, id).await?;
+    all.retain(|e| e.capability == capability.as_str());
+    all.sort_by_key(|e| e.priority);
+
+    if all.is_empty() {
+        return Ok(vec![PoolTestItem {
+            model_name: "(空)".into(),
+            priority: 0,
+            enabled: false,
+            ok: false,
+            message: format!("该分类 ({capability}) 没有模型, 请先添加"),
+            http_status: None,
+        }]);
+    }
+
+    let mut results = Vec::with_capacity(all.len());
+    for entry in &all {
+        if !entry.enabled {
+            results.push(PoolTestItem {
+                model_name: entry.model_name.clone(),
+                priority: entry.priority,
+                enabled: false,
+                ok: false,
+                message: "未启用, 跳过测试".into(),
+                http_status: None,
+            });
+            continue;
+        }
+        let clock = crate::subscription::schedule::WallClock::now();
+        let probe = ping::probe_subscription(&state, &row, &entry.model_name, None, clock).await;
+        // 测试失败 = 这个模型当前不可用, 与调度失败同样处理: 就地降序到链尾。
+        let priority = if probe.ok {
+            entry.priority
+        } else {
+            crate::subscription::store::demote_pool_model(
+                &state.db,
+                id,
+                &capability,
+                &entry.model_name,
+            )
+            .await
+            .unwrap_or(entry.priority)
+        };
+        results.push(PoolTestItem {
+            model_name: entry.model_name.clone(),
+            priority,
+            enabled: true,
+            ok: probe.ok,
+            message: probe.message,
+            http_status: probe.http_status,
+        });
+    }
+    Ok(results)
+}
+
+/// 单个模型的连通性测试 (增量测试用): 前端逐个模型调用, 每测完一个立刻上色。
+#[tauri::command]
+pub async fn test_pool_model(
+    state: State<'_, AppState>,
+    id: String,
+    capability: String,
+    model_name: String,
+) -> AppResult<PoolTestItem> {
+    let id = Uuid::parse_str(&id).map_err(|_| AppError::BadRequest("无效 id".into()))?;
+    let rt = {
+        let subs = state.subscriptions.read().await;
+        subs.get(&id)
+            .cloned()
+            .ok_or_else(|| AppError::SubscriptionNotFound(id.to_string()))?
+    };
+    let row = {
+        let g = rt.read().await;
+        g.row.clone()
+    };
+
+    // 只测确实在这条能力链里的模型: 前端刚加、还没保存的行不该被当成"测试失败"
+    let entry = crate::subscription::store::load_model_pool(&state.db, id)
+        .await?
+        .into_iter()
+        .find(|e| e.capability == capability.as_str() && e.model_name == model_name);
+    let Some(entry) = entry else {
+        return Err(AppError::BadRequest(format!(
+            "模型 {model_name} 不在 {capability} 能力链里 (可能还没保存)"
+        )));
+    };
+
+    if !entry.enabled {
+        return Ok(PoolTestItem {
+            model_name,
+            priority: entry.priority,
+            enabled: false,
+            ok: false,
+            message: "未启用, 跳过测试".into(),
+            http_status: None,
+        });
+    }
+
+    let clock = crate::subscription::schedule::WallClock::now();
+    let probe = ping::probe_subscription(&state, &row, &model_name, None, clock).await;
+    let priority = if probe.ok {
+        entry.priority
+    } else {
+        crate::subscription::store::demote_pool_model(&state.db, id, &capability, &model_name)
+            .await
+            .unwrap_or(entry.priority)
+    };
+    Ok(PoolTestItem {
+        model_name,
+        priority,
+        enabled: true,
+        ok: probe.ok,
+        message: probe.message,
+        http_status: probe.http_status,
+    })
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ModelPoolEntryDto {
+    pub id: String,
+    /// 前端会刻意剥离此字段 (外部 SaveModelPoolInput 已经带了 subscription_id),
+    /// 所以用 serde(default) 让 serde 反序列化时忽略缺失值 —— Rust handler 最终
+    /// 会用 input.subscription_id 覆盖这个字段, 不会留空.
+    #[serde(default)]
+    pub subscription_id: String,
+    pub capability: String,
+    pub model_name: String,
+    pub priority: i64,
+    pub enabled: bool,
+    #[serde(default)]
+    pub supported_inputs: Option<Vec<String>>,
+}
+
+impl From<crate::subscription::store::ModelPoolEntry> for ModelPoolEntryDto {
+    fn from(e: crate::subscription::store::ModelPoolEntry) -> Self {
+        Self {
+            id: e.id,
+            subscription_id: e.subscription_id.to_string(),
+            capability: e.capability,
+            model_name: e.model_name,
+            priority: e.priority,
+            enabled: e.enabled,
+            supported_inputs: e.supported_inputs,
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn load_model_pool(
+    state: State<'_, AppState>,
+    subscription_id: String,
+) -> AppResult<Vec<ModelPoolEntryDto>> {
+    use std::str::FromStr;
+    let id = Uuid::from_str(&subscription_id)
+        .map_err(|e| AppError::BadRequest(format!("invalid uuid: {e}")))?;
+    let entries = crate::subscription::store::load_model_pool(&state.db, id).await?;
+    Ok(entries.into_iter().map(ModelPoolEntryDto::from).collect())
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SaveModelPoolInput {
+    pub subscription_id: String,
+    pub entries: Vec<ModelPoolEntryDto>,
+}
+
+#[tauri::command]
+pub async fn save_model_pool(
+    state: State<'_, AppState>,
+    input: SaveModelPoolInput,
+) -> AppResult<()> {
+    use std::str::FromStr;
+    let id = Uuid::from_str(&input.subscription_id)
+        .map_err(|e| AppError::BadRequest(format!("invalid uuid: {e}")))?;
+    // 生成缺失的 id (前端可能新添加了 entry 但没生成 id)
+    let entries: Vec<crate::subscription::store::ModelPoolEntry> = input
+        .entries
+        .into_iter()
+        .map(|e| {
+            let real_id = if e.id.is_empty() {
+                Uuid::new_v4().to_string()
+            } else {
+                e.id
+            };
+            crate::subscription::store::ModelPoolEntry {
+                id: real_id,
+                subscription_id: id,
+                capability: e.capability,
+                model_name: e.model_name,
+                priority: e.priority,
+                enabled: e.enabled,
+                supported_inputs: e.supported_inputs,
+            }
+        })
+        .collect();
+    crate::subscription::store::save_model_pool(&state.db, id, &entries).await?;
+    // 池条目即接入: 按启用条目同步能力虚拟模型的绑定 (只动当前订阅)
+    sync_capability_bindings_from_pool(&state, id, &entries).await?;
+    Ok(())
+}
+
+/// 计算某个能力分类下, 当前订阅的绑定是否要变化。
+/// 返回 None = 无需变化; Some(ids) = 目标绑定列表 (含其他订阅, 保序)。
+fn pool_binding_target(current: &[Uuid], sub_id: Uuid, has_enabled_entry: bool) -> Option<Vec<Uuid>> {
+    let present = current.contains(&sub_id);
+    if present == has_enabled_entry {
+        return None;
+    }
+    let mut ids = current.to_vec();
+    if has_enabled_entry {
+        ids.push(sub_id);
+    } else {
+        ids.retain(|x| *x != sub_id);
+    }
+    Some(ids)
+}
+
+/// 保存池条目后, 把 5 个能力虚拟模型的订阅绑定同步成「有条目的订阅」集合。
+/// 读锁取快照 → 无锁落库 → 写锁更新内存, 避免持锁 await。
+async fn sync_capability_bindings_from_pool(
+    state: &State<'_, AppState>,
+    sub_id: Uuid,
+    entries: &[crate::subscription::store::ModelPoolEntry],
+) -> AppResult<()> {
+    use crate::virtual_model::model::{RoutingParadigm, VirtualModelName};
+
+    // 1. 读快照, 算出每个能力名的目标绑定
+    let changes: Vec<(VirtualModelName, Vec<Uuid>)> = {
+        let guard = state.virtual_models.read().await;
+        let mut out = Vec::new();
+        for name in VirtualModelName::all() {
+            if name.paradigm() != RoutingParadigm::Pool {
+                continue;
+            }
+            let Some(capability) = name.capability() else {
+                continue;
+            };
+            let has_enabled = entries
+                .iter()
+                .any(|e| e.capability == capability.as_str() && e.enabled);
+            let Some(cfg) = guard.get(&name) else {
+                continue;
+            };
+            if let Some(ids) = pool_binding_target(&cfg.subscription_ids, sub_id, has_enabled) {
+                out.push((name, ids));
+            }
+        }
+        out
+    };
+
+    if changes.is_empty() {
+        return Ok(());
+    }
+
+    // 2. 落库 (不持锁)
+    for (name, ids) in &changes {
+        crate::virtual_model::store::save_bindings(&state.db, name, ids).await?;
+    }
+
+    // 3. 更新内存表
+    let mut guard = state.virtual_models.write().await;
+    for (name, ids) in changes {
+        if let Some(cfg) = guard.get_mut(&name) {
+            cfg.subscription_ids = ids;
+            cfg.last_used_index = 0;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod pool_binding_sync_tests {
+    use super::pool_binding_target;
+    use uuid::Uuid;
+
+    #[test]
+    fn no_change_when_state_matches_entries() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        assert!(pool_binding_target(&[a, b], a, true).is_none());
+        assert!(pool_binding_target(&[a, b], Uuid::new_v4(), false).is_none());
+    }
+
+    #[test]
+    fn adds_sub_when_first_enabled_entry_appears() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let ids = pool_binding_target(&[a], b, true).expect("应追加绑定");
+        assert_eq!(ids, vec![a, b], "追加在末尾, 其他订阅保序");
+    }
+
+    #[test]
+    fn removes_sub_when_all_entries_gone_or_disabled() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let ids = pool_binding_target(&[a, b], a, false).expect("应解除绑定");
+        assert_eq!(ids, vec![b], "只摘当前订阅, 其余原样");
+    }
+
+    #[test]
+    fn only_touches_the_saved_subscription() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let c = Uuid::new_v4();
+        let ids = pool_binding_target(&[c, a, b], a, false).unwrap();
+        assert_eq!(ids, vec![c, b]);
+    }
 }
 
 #[tauri::command]
@@ -1560,7 +1721,7 @@ pub async fn update_enable_windows(
     store::update_row(&state.db, &row_snapshot).await?;
     let referenced_by = referenced_by_names(&state, &id).await;
     let guard = rt.read().await;
-    Ok(SubscriptionDto::from_runtime(&guard, referenced_by, &state.providers))
+    Ok(SubscriptionDto::from_runtime(&guard, referenced_by, &state.providers()))
 }
 
 /// The host machine's local wall clock, as the scheduler sees it. The web UI / TUI may run on
@@ -1602,12 +1763,33 @@ pub async fn reset_total_quota_usage(
     store::save_quota_usage_snapshot(&state.db, &id, &usage).await?;
     let referenced_by = referenced_by_names(&state, &id).await;
     let guard = rt.read().await;
-    Ok(SubscriptionDto::from_runtime(&guard, referenced_by, &state.providers))
+    Ok(SubscriptionDto::from_runtime(&guard, referenced_by, &state.providers()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extra_headers_reject_compliance_headers() {
+        let h = |k: &str| hdrs(&[(k, "v")]);
+        for k in ["originator", "User-Agent", "ChatGPT-Account-Id", "OpenAI-Beta"] {
+            assert!(
+                validate_extra_headers(&h(k), "Authorization", AuthType::ChatgptOauth).is_err(),
+                "{k} must be rejected for codex"
+            );
+        }
+        for k in ["user-agent", "x-amz-user-agent", "x-amzn-codewhisperer-optout", "x-amzn-kiro-agent-mode"] {
+            assert!(
+                validate_extra_headers(&h(k), "Authorization", AuthType::KiroOauth).is_err(),
+                "{k} must be rejected for kiro"
+            );
+        }
+        assert!(validate_extra_headers(&h("user-agent"), "x-api-key", AuthType::ApiKey).is_ok());
+        assert!(validate_extra_headers(&h("X-Team"), "x-api-key", AuthType::ChatgptOauth).is_ok());
+        assert!(validate_extra_headers(&h("X-API-Key"), "x-api-key", AuthType::ApiKey).is_err());
+        assert!(validate_extra_headers(&h("host"), "x-api-key", AuthType::ApiKey).is_err());
+    }
 
     fn hdrs(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
@@ -1836,5 +2018,34 @@ mod protocol_tests {
         s.opus = vec![rule("08:15")];
         let err = check_schedules_for(EndpointProtocol::Systemone, &s).unwrap_err();
         assert!(err.to_string().contains("System One"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod clone_tests {
+    use super::*;
+
+    #[test]
+    fn api_key_copy_keeps_config_and_resets_failure() {
+        let mut source = SubscriptionRow::test_fixture("anthropic", "default");
+        source.auth_type = AuthType::ApiKey;
+        source.api_key = "test-key".into();
+        source.enabled = false;
+        source.is_auth_failed = true;
+        source.last_error_message = Some("expired".into());
+        let now = Utc::now();
+        let copy = duplicate_subscription_row(&source, "Copy", now).unwrap();
+
+        assert_ne!(copy.id, source.id);
+        assert_eq!(copy.api_key, source.api_key);
+        assert_eq!(copy.base_url, source.base_url);
+        assert_eq!(copy.display_name, "Copy");
+        assert_eq!(copy.created_at, now);
+        assert!(!copy.enabled);
+        assert!(!copy.is_auth_failed);
+        assert!(copy.last_error_message.is_none());
+        assert!(source.is_auth_failed);
+        source.auth_type = AuthType::ChatgptOauth;
+        assert!(duplicate_subscription_row(&source, "OAuth copy", now).is_err());
     }
 }

@@ -1,0 +1,64 @@
+id: openai_chat
+display_name:
+  zh: "OpenAI Chat Completions"
+  zh-Hant: "OpenAI Chat Completions"
+  en: "OpenAI Chat Completions"
+  ja: "OpenAI Chat Completions"
+icon: openai
+category: first_party
+description:
+  zh: "openai.com /v1/chat/completions 旧版端点, 使用 platform.openai.com 控制台生成的 sk-... API Key. cc-router 做 Anthropic Messages ↔ OpenAI Chat Completions 协议翻译."
+  zh-Hant: "openai.com /v1/chat/completions 舊版端點, 使用 platform.openai.com 控制台生成的 sk-... API Key. cc-router 做 Anthropic Messages ↔ OpenAI Chat Completions 協議翻譯."
+  en: "Legacy openai.com /v1/chat/completions endpoint, using an sk-... API key created in the platform.openai.com console. cc-router translates between Anthropic Messages and OpenAI Chat Completions."
+  ja: "openai.com /v1/chat/completions 旧エンドポイント。platform.openai.com コンソールで発行した sk-... API Key を使用します。cc-router が Anthropic Messages ↔ OpenAI Chat Completions のプロトコル変換を行います。"
+homepage: "https://openai.com"
+docs_url: "https://platform.openai.com/docs/api-reference/chat"
+api_key_url: "https://platform.openai.com/api-keys"
+
+compatibility: verified
+compatibility_notes:
+  zh: "官方端点 sk- API key 实测可用"
+  zh-Hant: "官方端點 sk- API key 實測可用"
+  en: "Verified working with official sk- API key"
+  ja: "公式エンドポイントで sk- API Key にて動作確認済み"
+
+endpoints:
+  - id: paid
+    label:
+      zh: "OpenAI ChatCompletions · 官方付费"
+      zh-Hant: "OpenAI ChatCompletions · 官方付費"
+      en: "OpenAI ChatCompletions · Official (paid)"
+      ja: "OpenAI ChatCompletions · 公式（有料）"
+    description:
+      zh: "api.openai.com/v1/chat/completions, 按使用量计费 (input/output tokens)."
+      zh-Hant: "api.openai.com/v1/chat/completions, 按使用量計費 (input/output tokens)."
+      en: "api.openai.com/v1/chat/completions, billed by usage (input/output tokens)."
+      ja: "api.openai.com/v1/chat/completions。使用量（input/output tokens）に応じて課金されます。"
+    base_url: "https://api.openai.com"
+    messages_path: "/v1/chat/completions"
+    region: global
+    billing: pay_as_you_go
+
+default_endpoint: paid
+
+auth:
+  type: openai_chat_completions_api_key
+  header_name: "Authorization"
+  header_format: bearer
+
+required_headers: {}
+forward_headers: []
+
+model_discovery:
+  enabled: true
+  path: "/v1/models"
+  cache_ttl_hours: 168
+  example_models:
+    - "gpt-4o"
+    - "gpt-4o-mini"
+    - "gpt-4-turbo"
+    - "gpt-3.5-turbo"
+    - "o3"
+    - "o3-mini"
+
+expose_reasoning: false

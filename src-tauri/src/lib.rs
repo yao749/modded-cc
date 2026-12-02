@@ -8,7 +8,10 @@ pub mod commands;
 pub mod db;
 pub mod error;
 pub mod integrations;
+pub mod notify;
+pub mod session_monitor;
 pub mod oauth;
+pub mod plugins;
 pub mod observability;
 pub mod provider;
 pub mod proxy;
@@ -83,6 +86,7 @@ pub fn run() {
             None,
         ))
         .plugin(tauri_plugin_os::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             // 日志初始化
             let app_data_dir = app
@@ -91,6 +95,10 @@ pub fn run() {
                 .expect("无法解析 app_data_dir");
             observability::logger::init(&app_data_dir)?;
             info!(?app_data_dir, "cc-router starting");
+
+            app.manage(session_monitor::Monitor::new(app_data_dir.clone()));
+            app.manage(observability::live_feed::LiveFeed::default());
+            session_monitor::Monitor::start(app.handle().clone());
 
             // 窗口几何自适应 —— 必须先于 bootstrap: 几何计算是同步且极快的, 而
             // bootstrap 要跑 DB migration / provider 加载 / TLS。配合
@@ -119,16 +127,25 @@ pub fn run() {
             if let Err(e) = tray::setup(app, tray::TrayLocale::from_pref(&lang_pref)) {
                 error!(?e, "tray setup failed");
             }
+            // 系统桌面通知点击回调 (唤回主窗口并跳到事件对应的页面)
+            notify::setup_desktop_click_handler(app.handle());
 
             Ok(())
         })
         .on_window_event(tray::on_window_event)
         .invoke_handler(tauri::generate_handler![
+            session_monitor::get_live_sessions,
+            session_monitor::session_monitor_status,
+            session_monitor::session_monitor_client_version,
+            session_monitor::configure_session_monitor,
             commands::providers::list_providers,
             commands::subscriptions::list_subscriptions,
             commands::subscriptions::get_subscription,
             commands::subscriptions::create_subscription,
+            commands::subscriptions::clone_subscription,
             commands::subscriptions::update_subscription,
+            commands::subscriptions::preview_subscription_rebuild,
+            commands::subscriptions::rebuild_subscription_connection,
             commands::subscriptions::update_subscription_key,
             commands::subscriptions::delete_subscription,
             commands::subscriptions::set_subscription_enabled,
@@ -139,27 +156,41 @@ pub fn run() {
             commands::subscriptions::update_token_quotas,
             commands::subscriptions::update_slot_schedules,
             commands::subscriptions::update_enable_windows,
-            commands::subscriptions::get_host_clock,
-            commands::subscriptions::reset_total_quota_usage,
             commands::subscriptions::test_pool_connection,
             commands::subscriptions::test_pool_model,
             commands::subscriptions::load_model_pool,
             commands::subscriptions::save_model_pool,
+            commands::subscriptions::get_host_clock,
+            commands::subscriptions::reset_total_quota_usage,
             commands::virtual_models::list_virtual_models,
+            commands::virtual_models::list_custom_virtual_models,
+            commands::virtual_models::create_custom_virtual_model,
+            commands::virtual_models::update_custom_virtual_model,
+            commands::virtual_models::delete_custom_virtual_model,
             commands::virtual_models::update_virtual_model,
             commands::virtual_models::list_model_pools,
             commands::virtual_models::list_pool_subscription_order,
             commands::virtual_models::reorder_pool_subscriptions,
             commands::requests::list_requests,
+            commands::requests::get_request_headers,
+            commands::requests::get_request_detail,
+            commands::requests::list_session_requests,
+            commands::requests::get_request_facets,
+            commands::requests::get_request_neighbors,
+            commands::header_preview::preview_outbound_headers,
             commands::requests::export_requests_csv,
             commands::requests::export_requests_csv_text,
             commands::requests::list_supported_client_tools,
             commands::requests::get_client_activity,
+            observability::live_feed::get_live_requests,
             commands::statistics::get_overall_stats,
+            commands::statistics::get_cost_summary,
             commands::statistics::get_daily_series,
             commands::statistics::get_breakdown,
             commands::statistics::get_token_heatmap,
             commands::statistics::get_tool_breakdown,
+            commands::statistics::get_subscription_activity,
+            commands::statistics::get_request_mix,
             commands::receipts::get_receipt_summary,
             commands::events::list_events,
             commands::settings::get_settings,
@@ -185,6 +216,9 @@ pub fn run() {
             commands::updater::download_install_update,
             commands::debug::open_debug_dump_dir,
             commands::debug::clear_debug_dumps,
+            commands::oauth::start_chatgpt_browser_flow,
+            commands::oauth::poll_chatgpt_browser_flow,
+            commands::oauth::cancel_chatgpt_browser_flow,
             commands::oauth::start_chatgpt_device_flow,
             commands::oauth::poll_chatgpt_device_code,
             commands::oauth::create_chatgpt_oauth_subscription,
@@ -199,9 +233,27 @@ pub fn run() {
             commands::oauth::update_kiro_disguise_fields,
             commands::tls::tls_get_status,
             commands::tls::tls_get_ca_pem_path,
-            commands::tls::tls_export_ca_pem,
-            commands::tls::tls_get_ca_pem_text,
+            commands::tls::tls_export_ca_zip,
+            commands::tls::tls_get_ca_zip_bytes,
             commands::tls::tls_regenerate_leaf,
+            commands::plugins::list_plugins,
+            commands::plugins::load_plugin,
+            commands::plugins::stage_plugin_from_github,
+            commands::plugins::stage_plugin_from_dir,
+            commands::plugins::install_staged_plugin,
+            commands::plugins::discard_staged_plugin,
+            commands::plugins::uninstall_plugin,
+            commands::plugins::enable_plugin,
+            commands::plugins::disable_plugin,
+            commands::plugins::set_plugin_params,
+            commands::plugins::test_notifier_plugin,
+            commands::plugins::list_notifier_deliveries,
+            commands::plugins::list_plugin_virtual_models,
+            commands::plugins::test_search_plugin,
+            commands::plugins::test_desktop_notification,
+            commands::plugins::reorder_plugins,
+            commands::plugins::dry_run_rules_plugin,
+            commands::plugins::fetch_community_index,
             commands::tui::tui_launch_info,
             commands::tui::install_tui_command,
             commands::tui::uninstall_tui_command,
@@ -309,11 +361,18 @@ async fn bootstrap(
 
     let chatgpt_oauth = Arc::new(oauth::chatgpt::ChatGptOAuthManager::new(pool.clone()));
     let kiro_oauth = Arc::new(oauth::kiro::KiroOAuthManager::new(pool.clone()));
+    let (notify_hub, notify_rx) = notify::NotifyHub::new();
 
     let state = AppState {
         db: pool,
-        providers: Arc::new(providers),
+        providers: Arc::new(std::sync::RwLock::new(Arc::new(provider::registry::ProviderRegistry::builtin(providers)))),
+        pricing: Default::default(),
+        rules: Default::default(),
+        notifiers: Default::default(),
+        search: Default::default(),
+        notify: notify_hub,
         subscriptions: subscriptions_arc,
+        route_edits: Default::default(),
         virtual_models: Arc::new(RwLock::new(virtual_models)),
         settings: Arc::new(RwLock::new(settings)),
         http_bound_port: Arc::new(RwLock::new(None)),
@@ -344,6 +403,18 @@ async fn bootstrap(
 
     // 7b. 网页界面事件桥: Tauri emit → broadcast (SSE 订阅方在 proxy/web/events.rs)
     proxy::web::events::install_bridge(&handle, state.ui_events.clone());
+
+    // 7b. 系统插件进运行时 (厂商注册表 + 计价注册表; 要在代理启动前: 插件厂商订阅的请求会读注册表)。
+    // 失败不 fatal, 只是没有插件厂商 / 没有价格。
+    if let Err(e) = plugins::runtime::rebuild_runtime(&state).await {
+        tracing::warn!(error = %e, "加载系统插件失败");
+    }
+
+    // 7c. 通知后台消费端 (通知插件 + 内置桌面通知 + 每日汇总定时器)
+    let notify_state = state.clone();
+    tauri::async_runtime::spawn(async move {
+        notify::run_worker(notify_state, notify_rx).await;
+    });
 
     // 8. 启动代理. 失败不 fatal: 界面显示「未运行」与原因, 用户可点「启动代理服务」重试.
     let proxy_state = state.clone();

@@ -18,8 +18,8 @@ use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 use crate::oauth::chatgpt::{
-    build_codex_ua, ChatGptAccount, DeviceFlowStart, OAuthError, CHATGPT_ACCOUNT_ID_HEADER,
-    CODEX_ORIGINATOR,
+    build_codex_ua, BrowserFlowStart, ChatGptAccount, DeviceFlowStart, OAuthError,
+    CHATGPT_ACCOUNT_ID_HEADER, CODEX_ORIGINATOR,
 };
 use crate::oauth::kiro::{KiroAccount, KiroDeviceFlowStart, KiroImportPreview};
 use crate::provider::model::{AuthType, EndpointProtocol, SystemoneWire};
@@ -37,7 +37,7 @@ fn map_oauth_err(e: OAuthError) -> AppError {
     match e {
         OAuthError::Storage(msg) => AppError::internal(msg),
         OAuthError::PendingDeviceNotFound => {
-            AppError::BadRequest("device_code 不存在或已过期, 请重新发起登录".into())
+            AppError::BadRequest("登录会话不存在或已过期, 请重新发起登录".into())
         }
         OAuthError::DeviceCodeExpired => {
             AppError::BadRequest("登录链接已过期, 请重新发起".into())
@@ -45,9 +45,50 @@ fn map_oauth_err(e: OAuthError) -> AppError {
         OAuthError::RefreshTokenInvalid => {
             AppError::BadRequest("ChatGPT 登录已失效, 请重新登录".into())
         }
+        OAuthError::CallbackPortInUse(port) => AppError::BadRequest(format!(
+            "本地回调端口 {port} 已被占用 (例如另一个 Codex 登录流程正在运行), 请关闭后重试或切换为设备码登录"
+        )),
         // 其他都按通用上游错误处理
         other => AppError::internal(other.to_string()),
     }
+}
+
+/// 启动浏览器 OAuth 2.0 PKCE 登录 (首选): 绑定本地 1455 回调端口并返回授权页 URL.
+#[tauri::command]
+pub async fn start_chatgpt_browser_flow(
+    state: State<'_, AppState>,
+) -> AppResult<BrowserFlowStart> {
+    state
+        .chatgpt_oauth
+        .start_browser_flow()
+        .await
+        .map_err(map_oauth_err)
+}
+
+/// 轮询浏览器 PKCE 登录状态. 返回 Some(account) 表示授权完成且 token 已缓存; None 表示等待回调.
+#[tauri::command]
+pub async fn poll_chatgpt_browser_flow(
+    state: State<'_, AppState>,
+    flow_id: String,
+) -> AppResult<Option<ChatGptAccount>> {
+    state
+        .chatgpt_oauth
+        .poll_browser_flow(&flow_id)
+        .await
+        .map_err(map_oauth_err)
+}
+
+/// 取消进行中的浏览器 PKCE 登录并释放 1455 本地回调端口 (关弹窗或切到设备码登录时调).
+#[tauri::command]
+pub async fn cancel_chatgpt_browser_flow(
+    state: State<'_, AppState>,
+    flow_id: Option<String>,
+) -> AppResult<()> {
+    state
+        .chatgpt_oauth
+        .cancel_browser_flow(flow_id.as_deref())
+        .await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -85,9 +126,6 @@ pub struct CreateChatGptOAuthSubscriptionInput {
     pub endpoint_id: String,
     pub display_name: String,
     pub model_slots: ModelSlots,
-    /// 订阅所属组. 缺省 "classic".
-    #[serde(default)]
-    pub routing_group: Option<String>,
 }
 
 /// 用 device_code 取出后端缓存的完整 token, 落盘成一条新的 chatgpt_oauth 订阅,
@@ -97,8 +135,8 @@ pub async fn create_chatgpt_oauth_subscription(
     state: State<'_, AppState>,
     input: CreateChatGptOAuthSubscriptionInput,
 ) -> AppResult<SubscriptionDto> {
-    let provider = state
-        .providers
+    let registry = state.providers();
+    let provider = registry
         .get(&input.provider_id)
         .ok_or_else(|| AppError::ProviderNotFound(input.provider_id.clone()))?;
 
@@ -146,6 +184,7 @@ pub async fn create_chatgpt_oauth_subscription(
         model_slots: input.model_slots,
         slot_efforts: SlotEfforts::default(),
         slot_schedules: Default::default(),
+        billing: Default::default(),
         token_quotas: TokenQuotas::default(),
         enabled: true,
         is_auth_failed: false,
@@ -158,7 +197,8 @@ pub async fn create_chatgpt_oauth_subscription(
         auth_header_format: provider.auth.header_format.clone(),
         required_headers,
         forward_headers: provider.forward_headers.clone(),
-        forward_client_headers: false,
+        header_policy: crate::subscription::header_policy::HeaderPolicy::none(),
+        extra_headers: BTreeMap::new(),
         endpoint_protocol: EndpointProtocol::Messages,
         url_params: std::collections::BTreeMap::new(),
         systemone_wire: SystemoneWire::Standard,
@@ -167,7 +207,7 @@ pub async fn create_chatgpt_oauth_subscription(
         provider_display_name: provider.display_name.zh.clone(),
         provider_icon: provider.icon.clone().unwrap_or_default(),
         is_user_defined: false,
-        routing_group: input.routing_group.clone().unwrap_or_else(|| "classic".into()),
+        routing_group: "classic".into(),
         enable_windows: Vec::new(),
     };
 
@@ -186,7 +226,7 @@ pub async fn create_chatgpt_oauth_subscription(
     }
 
     let guard = rt.read().await;
-    Ok(SubscriptionDto::from_runtime(&guard, vec![], &state.providers))
+    Ok(SubscriptionDto::from_runtime(&guard, vec![], &state.providers()))
 }
 
 /// 撤销订阅的 OAuth 缓存 (前端在 disconnect / 删除订阅时调).
@@ -364,17 +404,14 @@ pub struct CreateKiroSubscriptionInput {
     pub disguise: Option<KiroDisguise>,
     #[serde(default)]
     pub profile_arn_override: Option<String>,
-    /// 订阅所属组. 缺省 "classic".
-    #[serde(default)]
-    pub routing_group: Option<String>,
 }
 #[tauri::command]
 pub async fn create_kiro_subscription(
     state: State<'_, AppState>,
     input: CreateKiroSubscriptionInput,
 ) -> AppResult<SubscriptionDto> {
-    let provider = state
-        .providers
+    let registry = state.providers();
+    let provider = registry
         .get(&input.provider_id)
         .ok_or_else(|| AppError::ProviderNotFound(input.provider_id.clone()))?;
     if !matches!(provider.auth.auth_type, AuthType::KiroOauth) {
@@ -426,6 +463,7 @@ pub async fn create_kiro_subscription(
         model_slots: input.model_slots,
         slot_efforts: SlotEfforts::default(),
         slot_schedules: Default::default(),
+        billing: Default::default(),
         token_quotas: TokenQuotas::default(),
         enabled: true,
         is_auth_failed: false,
@@ -438,7 +476,8 @@ pub async fn create_kiro_subscription(
         auth_header_format: provider.auth.header_format.clone(),
         required_headers,
         forward_headers: provider.forward_headers.clone(),
-        forward_client_headers: false,
+        header_policy: crate::subscription::header_policy::HeaderPolicy::none(),
+        extra_headers: BTreeMap::new(),
         endpoint_protocol: EndpointProtocol::Messages,
         url_params: std::collections::BTreeMap::new(),
         systemone_wire: SystemoneWire::Standard,
@@ -447,7 +486,7 @@ pub async fn create_kiro_subscription(
         provider_display_name: provider.display_name.zh.clone(),
         provider_icon: provider.icon.clone().unwrap_or_default(),
         is_user_defined: false,
-        routing_group: input.routing_group.clone().unwrap_or_else(|| "classic".into()),
+        routing_group: "classic".into(),
         enable_windows: Vec::new(),
     };
 
@@ -469,7 +508,7 @@ pub async fn create_kiro_subscription(
         subs.insert(id, rt.clone());
     }
     let guard = rt.read().await;
-    Ok(SubscriptionDto::from_runtime(&guard, vec![], &state.providers))
+    Ok(SubscriptionDto::from_runtime(&guard, vec![], &state.providers()))
 }
 
 #[tauri::command]

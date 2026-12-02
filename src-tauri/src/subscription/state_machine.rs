@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use sqlx::SqlitePool;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, RwLock};
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -57,25 +57,12 @@ pub fn apply<'a>(
     rt: Arc<RwLock<SubscriptionRuntime>>,
     event: Event,
 ) -> Pin<Box<dyn Future<Output = AppResult<Transition>> + Send + 'a>> {
-    apply_with_hint(pool, app, event_tx, rt, event, None)
-}
-
-/// 带 Retry-After hint 的 apply 变体. 冷却逻辑优先使用 hint, 没给就用默认硬编码.
-/// 常规调用用 `apply` 就够了; pipeline 层从上游响应头解析到 Retry-After 时用这个.
-pub fn apply_with_hint<'a>(
-    pool: &'a SqlitePool,
-    app: &'a AppHandle,
-    event_tx: &'a mpsc::Sender<EventEntry>,
-    rt: Arc<RwLock<SubscriptionRuntime>>,
-    event: Event,
-    retry_after_hint: Option<Duration>,
-) -> Pin<Box<dyn Future<Output = AppResult<Transition>> + Send + 'a>> {
     Box::pin(async move {
         let prev_state;
         let (transition, id, error_message_update) = {
             let mut guard = rt.write().await;
             prev_state = guard.state;
-            transition(&mut guard, &event, retry_after_hint)
+            transition(&mut guard, &event)
         };
 
         if transition.state_changed {
@@ -90,7 +77,15 @@ pub fn apply_with_hint<'a>(
 
             let _ = app.emit("subscription_state_changed", &id.to_string());
 
-            let display_name = rt.read().await.row.display_name.clone();
+            let (display_name, provider_name) = {
+                let g = rt.read().await;
+                let p = if g.row.provider_display_name.is_empty() {
+                    g.row.provider_id.clone()
+                } else {
+                    g.row.provider_display_name.clone()
+                };
+                (g.row.display_name.clone(), p)
+            };
             let from_str = serde_json::to_value(prev_state)
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_string))
@@ -111,6 +106,53 @@ pub fn apply_with_hint<'a>(
                     "last_error_code": error_message_update.as_deref().and_then(LastError::parse),
                 }),
             );
+
+            if let Some(st) = app.try_state::<crate::state::AppState>() {
+                let reason = error_message_update
+                    .clone()
+                    .unwrap_or_else(|| describe_event(&event).to_string());
+                let notify_event = if transition.new_state == SubscriptionState::AuthFailed {
+                    Some(crate::notify::NotifyEvent::SubscriptionAuthFailed {
+                        subscription_id: id.to_string(),
+                        subscription_name: display_name,
+                        provider_name,
+                        reason,
+                    })
+                } else if prev_state == SubscriptionState::Healthy
+                    && matches!(
+                        transition.new_state,
+                        SubscriptionState::RateLimited
+                            | SubscriptionState::QuotaExhausted
+                            | SubscriptionState::TransientError
+                    )
+                {
+                    Some(crate::notify::NotifyEvent::SubscriptionCooldown {
+                        subscription_id: id.to_string(),
+                        subscription_name: display_name,
+                        provider_name,
+                        reason,
+                    })
+                } else if transition.new_state == SubscriptionState::Healthy
+                    && matches!(
+                        prev_state,
+                        SubscriptionState::AuthFailed
+                            | SubscriptionState::RateLimited
+                            | SubscriptionState::QuotaExhausted
+                            | SubscriptionState::TransientError
+                    )
+                {
+                    Some(crate::notify::NotifyEvent::SubscriptionRecovered {
+                        subscription_id: id.to_string(),
+                        subscription_name: display_name,
+                        provider_name,
+                    })
+                } else {
+                    None
+                };
+                if let Some(ne) = notify_event {
+                    st.notify.emit(ne);
+                }
+            }
         }
 
         if let Some(duration) = transition.schedule_cooldown {
@@ -120,7 +162,6 @@ pub fn apply_with_hint<'a>(
             let rt = rt.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(duration).await;
-                // 冷却定时器触发时没有上游响应, 走普通 apply (hint=None).
                 if let Err(e) = apply(&pool, &app, &event_tx_clone, rt, Event::CooldownExpired).await {
                     warn!(?e, "cooldown apply 失败");
                 }
@@ -148,7 +189,6 @@ fn describe_event(e: &Event) -> &'static str {
 fn transition(
     rt: &mut SubscriptionRuntime,
     event: &Event,
-    retry_after_hint: Option<Duration>,
 ) -> (Transition, Uuid, Option<String>) {
     let now = Utc::now();
     let prev_state = rt.state;
@@ -255,38 +295,27 @@ fn transition(
         rt.state = new_state;
         rt.state_entered_at = now;
         rt.row.updated_at = now;
-
-        /// 用 hint 覆盖默认冷却时间, 没 hint 就用 fallback_secs.
-        fn cooldown_secs(hint: Option<Duration>, fallback_secs: u64) -> u64 {
-            hint.map(|d| d.as_secs()).unwrap_or(fallback_secs)
-        }
-
         match new_state {
             SubscriptionState::RateLimited => {
-                // 短期 RPM/TPM 限流. 上游给了 Retry-After 就尊重, 没给默认 60s.
-                let secs = cooldown_secs(retry_after_hint, 60);
-                rt.cooldown_until = Some(now + chrono::Duration::seconds(secs as i64));
-                schedule_cooldown = Some(Duration::from_secs(secs));
+                // 短期 RPM/TPM 限流: 60s 冷却即可
+                rt.cooldown_until = Some(now + chrono::Duration::seconds(60));
+                schedule_cooldown = Some(Duration::from_secs(60));
             }
             SubscriptionState::QuotaExhausted => {
-                // 5h/月度配额耗尽. 上游给了 Retry-After 就尊重 (哪怕短于 30min),
-                // 没给默认 30min 避免来回切换浪费请求.
-                let secs = cooldown_secs(retry_after_hint, 1800);
-                rt.cooldown_until = Some(now + chrono::Duration::seconds(secs as i64));
-                schedule_cooldown = Some(Duration::from_secs(secs));
+                // 5h/月度配额耗尽: 30min 冷却避免来回切换浪费请求.
+                // 不解析 message 里的精确 reset 时间, 文本格式 fragile.
+                rt.cooldown_until = Some(now + chrono::Duration::seconds(1800));
+                schedule_cooldown = Some(Duration::from_secs(1800));
             }
             SubscriptionState::TransientError => {
-                // 5xx 连续三次. Retry-After 在这个场景少见, 但尊重上游给出的值;
-                // 没给就按递增: 30→60→120→300s.
-                let default_secs: u64 = match rt.transient_error_level {
+                let secs = match rt.transient_error_level {
                     0 => 30,
                     1 => 60,
                     2 => 120,
                     _ => 300,
                 };
-                let secs = cooldown_secs(retry_after_hint, default_secs);
-                rt.cooldown_until = Some(now + chrono::Duration::seconds(secs as i64));
-                schedule_cooldown = Some(Duration::from_secs(secs));
+                rt.cooldown_until = Some(now + chrono::Duration::seconds(secs));
+                schedule_cooldown = Some(Duration::from_secs(secs as u64));
                 rt.transient_error_level = rt.transient_error_level.saturating_add(1);
             }
             SubscriptionState::AuthFailed => {
@@ -335,9 +364,11 @@ fn classify_http(
             // 请求内容问题，不计入错误（§5.2）
             SubscriptionState::Healthy
         }
-        // B 变体 (2026-10): 401/403 不当 AuthFailed 终态, 不写 last_error, 不进冷却。
-        // 坏 Key 订阅的模型由 pipeline 的 demote_failed_subject 沉到链尾, 稳态下跳过。
-        401 | 403 => SubscriptionState::Healthy,
+        401 | 403 => {
+            *last_error = Some(LastError::AuthFailed { status }.message());
+            rt.last_error_message = last_error.clone();
+            SubscriptionState::AuthFailed
+        }
         429 => {
             *last_error = Some(LastError::RateLimited.message());
             rt.last_error_message = last_error.clone();
@@ -377,22 +408,18 @@ mod tests {
     #[test]
     fn healthy_to_rate_limited_on_429() {
         let mut rt = runtime();
-        let (t, _, _) = transition(&mut rt, &Event::HttpStatus(429), None);
+        let (t, _, _) = transition(&mut rt, &Event::HttpStatus(429));
         assert!(t.state_changed);
         assert_eq!(rt.state, SubscriptionState::RateLimited);
         assert!(rt.cooldown_until.is_some());
     }
 
     #[test]
-    fn healthy_stays_healthy_on_401_b_variant() {
-        // B 变体 (2026-10): 401/403 不当 AuthFailed 终态, 订阅保持 Healthy,
-        // 坏 Key 的隔离交给 pipeline 的模型级降序。
+    fn healthy_to_auth_failed_on_401() {
         let mut rt = runtime();
-        let (t, _, _) = transition(&mut rt, &Event::HttpStatus(401), None);
-        assert!(!t.state_changed);
-        assert_eq!(rt.state, SubscriptionState::Healthy);
-        assert!(!rt.row.is_auth_failed);
-        assert!(rt.last_error_message.is_none());
+        let (t, _, _) = transition(&mut rt, &Event::HttpStatus(401));
+        assert!(t.state_changed);
+        assert_eq!(rt.state, SubscriptionState::AuthFailed);
     }
 
     #[test]
@@ -400,7 +427,7 @@ mod tests {
         // 即便 retry.rs 把 400 改为可重试,state_machine 应保留「不冷却」语义
         // 避免客户端 bug 把所有订阅冷却。
         let mut rt = runtime();
-        let (t, _, _) = transition(&mut rt, &Event::HttpStatus(400), None);
+        let (t, _, _) = transition(&mut rt, &Event::HttpStatus(400));
         assert!(!t.state_changed);
         assert_eq!(rt.state, SubscriptionState::Healthy);
         assert!(rt.cooldown_until.is_none());
@@ -412,7 +439,7 @@ mod tests {
         // 404/422 等同 400 的语义: 跳下家但不冷却
         let mut rt = runtime();
         for status in [404, 422, 410, 408] {
-            let (t, _, _) = transition(&mut rt, &Event::HttpStatus(status), None);
+            let (t, _, _) = transition(&mut rt, &Event::HttpStatus(status));
             assert!(!t.state_changed, "status {} should not change state", status);
             assert_eq!(rt.state, SubscriptionState::Healthy);
             assert!(rt.cooldown_until.is_none());
@@ -424,11 +451,11 @@ mod tests {
     fn transient_error_after_three_fives() {
         let mut rt = runtime();
         for _ in 0..2 {
-            let (t, _, _) = transition(&mut rt, &Event::HttpStatus(500), None);
+            let (t, _, _) = transition(&mut rt, &Event::HttpStatus(500));
             assert!(!t.state_changed);
             assert_eq!(rt.state, SubscriptionState::Healthy);
         }
-        let (t, _, _) = transition(&mut rt, &Event::HttpStatus(500), None);
+        let (t, _, _) = transition(&mut rt, &Event::HttpStatus(500));
         assert!(t.state_changed);
         assert_eq!(rt.state, SubscriptionState::TransientError);
     }
@@ -437,7 +464,7 @@ mod tests {
     fn exponential_backoff_levels() {
         let mut rt = runtime();
         for _ in 0..3 {
-            transition(&mut rt, &Event::HttpStatus(500), None);
+            transition(&mut rt, &Event::HttpStatus(500));
         }
         assert_eq!(rt.state, SubscriptionState::TransientError);
         let cooldown = rt.cooldown_until.unwrap();
@@ -449,9 +476,9 @@ mod tests {
     fn cooldown_expired_returns_to_healthy() {
         let mut rt = runtime();
         for _ in 0..3 {
-            transition(&mut rt, &Event::HttpStatus(500), None);
+            transition(&mut rt, &Event::HttpStatus(500));
         }
-        let (t, _, _) = transition(&mut rt, &Event::CooldownExpired, None);
+        let (t, _, _) = transition(&mut rt, &Event::CooldownExpired);
         assert!(t.state_changed);
         assert_eq!(rt.state, SubscriptionState::Healthy);
     }
@@ -459,9 +486,9 @@ mod tests {
     #[test]
     fn disabled_preserved_through_events() {
         let mut rt = runtime();
-        transition(&mut rt, &Event::UserDisable, None);
+        transition(&mut rt, &Event::UserDisable);
         assert_eq!(rt.state, SubscriptionState::Disabled);
-        let (t, _, _) = transition(&mut rt, &Event::RequestSucceeded, None);
+        let (t, _, _) = transition(&mut rt, &Event::RequestSucceeded);
         assert!(!t.state_changed);
         assert_eq!(rt.state, SubscriptionState::Disabled);
     }
@@ -469,36 +496,31 @@ mod tests {
     #[test]
     fn request_success_resets_error_count() {
         let mut rt = runtime();
-        transition(&mut rt, &Event::HttpStatus(500), None);
-        transition(&mut rt, &Event::RequestSucceeded, None);
+        transition(&mut rt, &Event::HttpStatus(500));
+        transition(&mut rt, &Event::RequestSucceeded);
         assert_eq!(rt.consecutive_errors, 0);
     }
 
     #[test]
     fn auth_failed_only_clears_on_user_key_update() {
-        // AuthFailed 状态仍存在 (scheduler/recheck_worker/TUI 引用), 复活
-        // 逻辑只对 UserUpdateKey 响应, CooldownExpired 不自动恢复。
-        // B 变体: HTTP 401 不再触发 AuthFailed, 这里手动设置状态测试复活分支。
         let mut rt = runtime();
-        rt.state = SubscriptionState::AuthFailed;
-        rt.row.is_auth_failed = true;
-
-        let (t, _, _) = transition(&mut rt, &Event::CooldownExpired, None);
+        transition(&mut rt, &Event::HttpStatus(401));
+        assert_eq!(rt.state, SubscriptionState::AuthFailed);
+        let (t, _, _) = transition(&mut rt, &Event::CooldownExpired);
         assert!(!t.state_changed);
-
-        let (t, _, _) = transition(&mut rt, &Event::UserUpdateKey, None);
+        let (t, _, _) = transition(&mut rt, &Event::UserUpdateKey);
         assert!(t.state_changed);
         assert_eq!(rt.state, SubscriptionState::Healthy);
     }
 
     #[test]
     fn manual_reset_revives_from_auth_failed() {
-        // 手动复活: UserManualReset 应能把 AuthFailed 状态拉回 Healthy, 与 UserUpdateKey 等价。
         let mut rt = runtime();
-        rt.state = SubscriptionState::AuthFailed;
-        rt.row.is_auth_failed = true;
+        transition(&mut rt, &Event::HttpStatus(401));
+        assert_eq!(rt.state, SubscriptionState::AuthFailed);
+        assert!(rt.row.is_auth_failed);
 
-        let (t, _, _) = transition(&mut rt, &Event::UserManualReset, None);
+        let (t, _, _) = transition(&mut rt, &Event::UserManualReset);
         assert!(t.state_changed);
         assert_eq!(rt.state, SubscriptionState::Healthy);
         assert!(!rt.row.is_auth_failed);
@@ -508,11 +530,11 @@ mod tests {
     #[test]
     fn manual_reset_clears_rate_limited_cooldown() {
         let mut rt = runtime();
-        transition(&mut rt, &Event::HttpStatus(429), None);
+        transition(&mut rt, &Event::HttpStatus(429));
         assert_eq!(rt.state, SubscriptionState::RateLimited);
         assert!(rt.cooldown_until.is_some());
 
-        let (t, _, _) = transition(&mut rt, &Event::UserManualReset, None);
+        let (t, _, _) = transition(&mut rt, &Event::UserManualReset);
         assert!(t.state_changed);
         assert_eq!(rt.state, SubscriptionState::Healthy);
         assert!(rt.cooldown_until.is_none());
@@ -522,12 +544,12 @@ mod tests {
     fn manual_reset_clears_transient_error_level() {
         let mut rt = runtime();
         for _ in 0..3 {
-            transition(&mut rt, &Event::HttpStatus(500), None);
+            transition(&mut rt, &Event::HttpStatus(500));
         }
         assert_eq!(rt.state, SubscriptionState::TransientError);
         assert!(rt.transient_error_level > 0);
 
-        let (t, _, _) = transition(&mut rt, &Event::UserManualReset, None);
+        let (t, _, _) = transition(&mut rt, &Event::UserManualReset);
         assert!(t.state_changed);
         assert_eq!(rt.state, SubscriptionState::Healthy);
         assert_eq!(rt.transient_error_level, 0);
@@ -537,11 +559,11 @@ mod tests {
     #[test]
     fn manual_reset_does_not_unbreak_disabled() {
         let mut rt = runtime();
-        transition(&mut rt, &Event::UserDisable, None);
+        transition(&mut rt, &Event::UserDisable);
         assert_eq!(rt.state, SubscriptionState::Disabled);
 
         // 手动重置不应自动启用被用户主动关掉的订阅
-        let (t, _, _) = transition(&mut rt, &Event::UserManualReset, None);
+        let (t, _, _) = transition(&mut rt, &Event::UserManualReset);
         assert!(!t.state_changed);
         assert_eq!(rt.state, SubscriptionState::Disabled);
         assert!(!rt.row.enabled);
@@ -550,7 +572,7 @@ mod tests {
     #[test]
     fn manual_reset_idempotent_on_healthy() {
         let mut rt = runtime();
-        let (t, _, _) = transition(&mut rt, &Event::UserManualReset, None);
+        let (t, _, _) = transition(&mut rt, &Event::UserManualReset);
         assert!(!t.state_changed);
         assert_eq!(rt.state, SubscriptionState::Healthy);
     }
@@ -561,7 +583,6 @@ mod tests {
         let (t, _, _) = transition(
             &mut rt,
             &Event::UpstreamSseError { is_quota_exhausted: false },
-            None,
         );
         assert!(t.state_changed);
         assert_eq!(rt.state, SubscriptionState::RateLimited);
@@ -575,7 +596,6 @@ mod tests {
         let (t, _, _) = transition(
             &mut rt,
             &Event::UpstreamSseError { is_quota_exhausted: true },
-            None,
         );
         assert!(t.state_changed);
         assert_eq!(rt.state, SubscriptionState::QuotaExhausted);
@@ -590,10 +610,9 @@ mod tests {
         transition(
             &mut rt,
             &Event::UpstreamSseError { is_quota_exhausted: true },
-            None,
         );
         assert_eq!(rt.state, SubscriptionState::QuotaExhausted);
-        let (t, _, _) = transition(&mut rt, &Event::CooldownExpired, None);
+        let (t, _, _) = transition(&mut rt, &Event::CooldownExpired);
         assert!(t.state_changed);
         assert_eq!(rt.state, SubscriptionState::Healthy);
     }

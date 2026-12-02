@@ -90,10 +90,7 @@ pub async fn fetch(
         .models
         .into_iter()
         .filter(|m| m.visibility.as_deref() == Some("list"))
-        .map(|m| ModelInfo {
-            id: m.slug,
-            display_name: m.display_name,
-        })
+        .map(|m| ModelInfo::new(m.slug, m.display_name))
         .collect();
     if models.is_empty() {
         return Err(DiscoveryError::InvalidResponse(

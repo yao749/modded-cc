@@ -31,6 +31,8 @@ interface Props {
   vmName: VirtualModelName;
   onChange: (ids: string[]) => void;
   onRemove: (id: string) => void;
+  /** 可选: 自定义每行显示的模型文案 (能力池按池链首模型显示). 缺省走四槽 / fallback 规则. */
+  modelFor?: (sub: SubscriptionDto | undefined) => string;
 }
 
 export function SortableSubscriptionList({
@@ -40,6 +42,7 @@ export function SortableSubscriptionList({
   vmName,
   onChange,
   onRemove,
+  modelFor,
 }: Props) {
   const { t } = useT();
   const sensors = useSensors(
@@ -69,15 +72,22 @@ export function SortableSubscriptionList({
             // 未配置且翻译类 → 警示 (dispatch 层会跳过该候选)。
             const isJevCard = vmName === "model-jev";
             const fallbackModel = sub?.model_slots.fallback?.trim() ?? "";
-            const realModel = isJevCard
-              ? (sub && jevModelOf(sub)) || t("sortableSub.passthrough")
-              : slot === null
-                ? fallbackModel || t("sortableSub.passthrough")
-                : sub
-                  ? sub.model_slots[slot]
-                  : "?";
+            const realModel = modelFor
+              ? modelFor(sub)
+              : isJevCard
+                ? (sub && jevModelOf(sub)) || t("sortableSub.passthrough")
+                : slot === null
+                  ? fallbackModel || t("sortableSub.passthrough")
+                  : sub
+                    ? sub.model_slots[slot]
+                    : "?";
             const fallbackSkipped =
-              !isJevCard && slot === null && !fallbackModel && !!sub && !isAnthropicPassthrough(sub.auth_type);
+              !modelFor &&
+              !isJevCard &&
+              slot === null &&
+              !fallbackModel &&
+              !!sub &&
+              !isAnthropicPassthrough(sub.auth_type);
             return (
               <SortableRow
                 key={id}

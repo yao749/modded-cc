@@ -2,8 +2,10 @@ import { NavLink, useLocation } from "react-router";
 import { useEffect, useState, type ReactNode } from "react";
 import {
   Activity,
+  ArrowRight,
   BarChart3,
   BookOpen,
+  Bot,
   DatabaseBackup,
   Info,
   Key,
@@ -12,6 +14,7 @@ import {
   Moon,
   Palette,
   PartyPopper,
+  Puzzle,
   Receipt,
   RefreshCw,
   ScrollText,
@@ -23,13 +26,18 @@ import {
 import { cn } from "@/lib/utils";
 import { useSubscriptions } from "@/hooks/useSubscriptions";
 import { useVirtualModels } from "@/hooks/useVirtualModels";
+import { CAPABILITY_NAMES } from "@/lib/virtualModels";
 import { useProxyStatus } from "@/hooks/useSettings";
 import { useUpdater } from "@/hooks/useUpdater";
 import { useT } from "@/i18n";
-import { runtime, webLogout, webSession } from "@/runtime";
+import { isTauriHost, runtime, webLogout, webSession } from "@/runtime";
 import { LogoMark } from "@/components/sketch/LogoMark";
+import { SparrowBakeryLogo } from "@/components/plugins/SparrowBakeryLogo";
 import { SidebarIcon, type SidebarIconName } from "@/components/sketch/SidebarIcon";
 import { useReleaseNotesDialog } from "@/components/release-notes/ReleaseNotesController";
+import { useOnboardingState } from "@/components/onboarding/useOnboardingState";
+import { useWizard } from "@/components/onboarding/wizardStore";
+import { ONBOARDING_STEPS, stepIndex } from "@/lib/onboardingFlow";
 import { useTheme, type ColorMode } from "@/hooks/useTheme";
 import { PixelIcon } from "@/components/win2k/PixelIcon";
 import { isPlainBased, nextThemeId, themeDef, type ThemeArt } from "@/themes";
@@ -38,11 +46,13 @@ import { isPlainBased, nextThemeId, themeDef, type ThemeArt } from "@/themes";
 const PLAIN_ICONS: Record<SidebarIconName, LucideIcon> = {
   guide: BookOpen,
   live: Activity,
+  agent: Bot,
   vm: Layers,
   subs: Key,
   logs: ScrollText,
   stats: BarChart3,
   receipts: Receipt,
+  plugins: Puzzle,
   updates: RefreshCw,
   backup: DatabaseBackup,
   settings: SettingsIcon,
@@ -70,6 +80,10 @@ interface NavItem {
   to: string;
   label: string;
   icon: SidebarIconName;
+  /** 可选自定义标签内容 (如 Sparrow Bakery 字标 Logo)，无障碍名仍由 label 承担 */
+  labelNode?: ReactNode;
+  /** 悬停提示文案 */
+  title?: string;
   badge?: string | (() => string | null);
   dot?: boolean;
   /** 点的语义: 默认 err(红, 有更新) / ok(绿, 代理在跑) */
@@ -78,82 +92,80 @@ interface NavItem {
   dotLabelKey?: string;
   /** 自定义激活判定; 缺省走 NavLink 的 pathname 匹配 (它不看 query) */
   active?: boolean;
-  /** 精确匹配 (NavLink 的 end): 只在路径完全相等时高亮。
-   *  给「互不为父子」的兄弟路由用 —— 默认的前缀匹配会让 /pool 在
-   *  /pool/subscriptions 上也亮着, 出现两个激活项。 */
-  end?: boolean;
-}
-
-/** 导航分组: 经典组无标题, 能力池组带组标题 (见 docs/routing-mode-portal-plan.md §3) */
-interface NavGroup {
-  labelKey?: string;
-  items: NavItem[];
 }
 
 export function Sidebar() {
   const { t } = useT();
-  const subs = useSubscriptions();
+  const subs = useSubscriptions("classic");
+  const poolSubs = useSubscriptions("pool");
   const proxy = useProxyStatus();
   const { detected } = useUpdater();
   const vms = useVirtualModels();
   const notes = useReleaseNotesDialog();
   const { art, mode, setMode, themeId, setThemeId } = useTheme();
   const location = useLocation();
+  const onboarding = useOnboardingState();
+  const wizard = useWizard();
+  // 引导被「稍后再设置」关掉、又还没走完: 侧栏底部给一个回去的入口
+  const showResume = onboarding.data?.completed === false && wizard.state.dismissed;
 
   const subsCount = subs.data?.length ?? 0;
+  const poolSubsCount = poolSubs.data?.length ?? 0;
+  // 侧栏徽标要和页面上的卡片数一致: 经典页只列四槽 + fallback, 能力模型在池页
+  const vmCount = vms.data?.filter((v) => !CAPABILITY_NAMES.has(v.name)).length ?? 6;
   const running = proxy.data?.running ?? false;
   const hasUpdate = detected !== null;
   // 「备份与迁移」是设置页的一个 tab (?tab=backup) 的快捷入口; 两项同路径, 按 query 区分谁亮
   const onSettings = location.pathname === "/settings";
   const onBackupTab = onSettings && new URLSearchParams(location.search).get("tab") === "backup";
 
-  const groups: NavGroup[] = [
+  const items: NavItem[] = [
+    { to: "/guide", label: t("sidebar.nav.guide"), icon: "guide" },
     {
-      items: [
-        { to: "/guide", label: t("sidebar.nav.guide"), icon: "guide" },
-        {
-          to: "/live-routing",
-          label: t("sidebar.nav.liveRouting"),
-          icon: "live",
-          dot: running,
-          dotTone: "ok",
-          dotLabelKey: "sidebar.proxyRunning",
-        },
-        {
-          to: "/virtual-models",
-          label: t("sidebar.nav.virtualModels"),
-          icon: "vm",
-          badge: String(vms.data?.length ?? 5),
-        },
-        { to: "/subscriptions", label: t("sidebar.nav.subscriptions"), icon: "subs", badge: subsCount > 0 ? String(subsCount) : undefined },
-        { to: "/request-logs", label: t("sidebar.nav.requestLogs"), icon: "logs" },
-        { to: "/statistics", label: t("sidebar.nav.statistics"), icon: "stats" },
-        { to: "/receipts", label: t("sidebar.nav.receipts"), icon: "receipts" },
-        {
-          to: "/updates",
-          label: t("sidebar.nav.updates"),
-          icon: "updates",
-          dot: hasUpdate,
-          dotLabelKey: "sidebar.updateAvailable",
-        },
-        { to: "/settings?tab=backup", label: t("sidebar.nav.backup"), icon: "backup", active: onBackupTab },
-        { to: "/settings", label: t("sidebar.nav.settings"), icon: "settings", active: onSettings && !onBackupTab },
-        { to: "/about", label: t("sidebar.nav.about"), icon: "about" },
-      ],
+      to: "/live-routing",
+      label: t("sidebar.nav.liveRouting"),
+      icon: "live",
+      dot: running,
+      dotTone: "ok",
+      dotLabelKey: "sidebar.proxyRunning",
     },
     {
-      // 能力池组: 非本模式也可点 —— 点进去就是门户, 由 ModeBanner 引导一键切模式
-      labelKey: "sidebar.group.pool",
-      items: [
-        // 图标复用现有涂鸦: 池总览是矩阵 → stats; 池的虚拟模型 → vm; 池订阅 → subs。
-        // 三个池路由是兄弟不是父子, /pool 与 /pool/models 需 end 精确匹配 ——
-        // 否则 /pool 的前缀匹配会让它在 /pool/subscriptions、/pool/models 上也亮着。
-        // 池订阅项刻意不加 end: 它的编辑页 /pool/subscriptions/:id 仍应让它保持高亮。
-        { to: "/pool/subscriptions", label: t("sidebar.nav.poolSubs"), icon: "subs" },
-        { to: "/pool", label: t("sidebar.nav.pool"), icon: "stats", end: true },
-        { to: "/pool/models", label: t("sidebar.nav.poolModels"), icon: "vm", end: true },
-      ],
+      to: "/virtual-models",
+      label: t("sidebar.nav.virtualModels"),
+      icon: "vm",
+      badge: String(vmCount),
     },
+    { to: "/subscriptions", label: t("sidebar.nav.subscriptions"), icon: "subs", badge: subsCount > 0 ? String(subsCount) : undefined },
+    // 能力池组 (门户): 池订阅列表 / 池总览 / 能力虚拟模型. 三个兄弟路由需精确匹配高亮.
+    {
+      to: "/pool/subscriptions",
+      label: t("sidebar.nav.poolSubs"),
+      icon: "subs",
+      badge: poolSubsCount > 0 ? String(poolSubsCount) : undefined,
+    },
+    { to: "/pool", label: t("sidebar.nav.pool"), icon: "stats", active: location.pathname === "/pool" },
+    { to: "/pool/models", label: t("sidebar.nav.poolModels"), icon: "vm", active: location.pathname === "/pool/models" },
+    ...(isTauriHost ? [{ to: "/agent-monitor", label: t("agentMonitor.title"), icon: "agent" as const }] : []),
+    { to: "/request-logs", label: t("sidebar.nav.requestLogs"), icon: "logs" },
+    { to: "/statistics", label: t("sidebar.nav.statistics"), icon: "stats" },
+    { to: "/receipts", label: t("sidebar.nav.receipts"), icon: "receipts" },
+    {
+      to: "/plugins",
+      label: t("sidebar.nav.pluginsTitle"),
+      title: t("sidebar.nav.pluginsTitle"),
+      labelNode: <SparrowBakeryLogo className="nav-bakery-logo" />,
+      icon: "plugins",
+    },
+    {
+      to: "/updates",
+      label: t("sidebar.nav.updates"),
+      icon: "updates",
+      dot: hasUpdate,
+      dotLabelKey: "sidebar.updateAvailable",
+    },
+    { to: "/settings?tab=backup", label: t("sidebar.nav.backup"), icon: "backup", active: onBackupTab },
+    { to: "/settings", label: t("sidebar.nav.settings"), icon: "settings", active: onSettings && !onBackupTab },
+    { to: "/about", label: t("sidebar.nav.about"), icon: "about" },
   ];
 
   const [showLogout, setShowLogout] = useState(false);
@@ -177,40 +189,55 @@ export function Sidebar() {
        * 版本号只以手写小字出现在底部「更新内容」入口上 (已读时)。
        * .nav-list / .nav-extra 默认 display: contents 不参与布局, Win2000 画风把它们画成凹陷的列表框。 */}
       <div className="nav-list">
-        {groups.map((group, gi) => (
-          <div className="nav-group" key={group.labelKey ?? `g${gi}`}>
-            {group.labelKey && <div className="nav-group-label">{t(group.labelKey)}</div>}
-            {group.items.map((it) => {
-              const badge = typeof it.badge === "function" ? it.badge() : it.badge;
-              return (
-                <NavLink
-                  key={it.to}
-                  to={it.to}
-                  end={it.end}
-                  className={({ isActive }) => cn("nav-item", (it.active ?? isActive) && "active")}
-                  aria-current={it.active === false ? false : undefined}
-                >
-                  <span className="nav-icon">
-                    <NavIcon name={it.icon} art={art} />
-                  </span>
-                  <span className="nav-label">{it.label}</span>
-                  {badge && <span className="badge mono">{badge}</span>}
-                  {!badge && it.dot && (
-                    <NavDot
-                      art={art}
-                      tone={it.dotTone ?? "err"}
-                      label={t(it.dotLabelKey ?? "sidebar.updateAvailable")}
-                    />
-                  )}
-                </NavLink>
-              );
-            })}
-          </div>
-        ))}
+        {items.map((it) => {
+          const badge = typeof it.badge === "function" ? it.badge() : it.badge;
+          return (
+            <NavLink
+              key={it.to}
+              to={it.to}
+              className={({ isActive }) => cn("nav-item", (it.active ?? isActive) && "active")}
+              aria-current={it.active === false ? false : undefined}
+              title={it.title}
+            >
+              <span className="nav-icon">
+                <NavIcon name={it.icon} art={art} />
+              </span>
+              <span className={cn("nav-label", it.labelNode && "nav-label-logo")}>
+                {it.labelNode ? (
+                  <>
+                    {it.labelNode}
+                    <span className="sr-only">{it.label}</span>
+                  </>
+                ) : (
+                  it.label
+                )}
+              </span>
+              {badge && <span className="badge mono">{badge}</span>}
+              {!badge && it.dot && (
+                <NavDot
+                  art={art}
+                  tone={it.dotTone ?? "err"}
+                  label={t(it.dotLabelKey ?? "sidebar.updateAvailable")}
+                />
+              )}
+            </NavLink>
+          );
+        })}
       </div>
       <div className="nav-footer">
         {/* 与品牌区下方对称的手画波浪线 */}
         {art === "sketch" && <SketchRule className="foot-rule" />}
+        {showResume && (
+          <button type="button" className="ob-resume" onClick={wizard.reopen}>
+            <span>
+              {t("onboarding.wizard.resume", {
+                n: stepIndex(wizard.state.step) + 1,
+                total: ONBOARDING_STEPS.length,
+              })}
+            </span>
+            <ArrowRight size={14} aria-hidden="true" />
+          </button>
+        )}
         {(notes.hasNotes || showLogout) && (
           <div className="nav-extra">
             {notes.hasNotes && (

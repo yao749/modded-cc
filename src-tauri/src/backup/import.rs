@@ -10,7 +10,7 @@ use uuid::Uuid;
 use super::format::{export_to_row, header_field, ExportFile, ExportSubscription, SecretsPlain, FIELD_API_KEY};
 use crate::commands::subscriptions::{
     check_schedules_for, validate_base_url, validate_gemini_messages_path, validate_messages_path,
-    validate_required_headers, validate_slot_efforts, validate_token_quotas,
+    validate_extra_headers, validate_required_headers, validate_slot_efforts, validate_token_quotas,
 };
 use crate::error::{AppError, AppResult};
 use crate::provider::model::{AuthType, EndpointProtocol, Provider};
@@ -23,7 +23,7 @@ pub struct LocalState {
     pub bindings: HashMap<VirtualModelName, Vec<Uuid>>,
     /// Built-in provider registry: built-in subscriptions get their connection re-snapshotted
     /// from it instead of trusting the file (see [`rebuilt_connection`]).
-    pub providers: Arc<HashMap<String, Provider>>,
+    pub providers: Arc<crate::provider::registry::ProviderRegistry>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -57,6 +57,7 @@ pub struct ImportPreview {
     pub has_secrets: bool,
     pub local_subscription_count: usize,
     pub subscriptions: Vec<PreviewItem>,
+    pub custom_model_conflicts: Vec<String>,
 }
 
 /// Re-runs the checks `create_subscription` / `update_subscription` apply, so an edited file
@@ -81,6 +82,8 @@ fn validate_entry(sub: &ExportSubscription) -> Result<(), String> {
             headers.entry(name.clone()).or_insert_with(|| "redacted".into());
         }
         validate_required_headers(&headers, &sub.auth_header_name)?;
+        // 导入文件不可信: 自定义头与编辑页走同一套校验 (不许盖鉴权头 / 合规头)。
+        validate_extra_headers(&sub.extra_headers, &sub.auth_header_name, sub.auth_type)?;
         validate_slot_efforts(&sub.slot_efforts)?;
         validate_token_quotas(&sub.token_quotas)?;
         // 与 provider 加载期的约束一致: System One 只走透传, 其它鉴权类型没有对应 dispatch。
@@ -145,6 +148,9 @@ pub fn preview(file: &ExportFile, local: &LocalState) -> ImportPreview {
         exported_at: file.exported_at.timestamp_millis(),
         has_secrets: file.secrets.is_some(),
         local_subscription_count: local.existing_ids.len(),
+        custom_model_conflicts: file.virtual_models.iter()
+            .filter(|vm| vm.name.is_custom() && local.bindings.contains_key(&vm.name))
+            .map(|vm| vm.name.as_str().to_owned()).collect(),
         subscriptions: file
             .subscriptions
             .iter()
@@ -164,10 +170,15 @@ pub fn preview(file: &ExportFile, local: &LocalState) -> ImportPreview {
                     status,
                     has_api_key: s.has_api_key,
                     // Re-snapshotted subscriptions get every header back from the registry.
-                    redacted_headers: if rebuilt_connection(s, &local.providers).is_some() {
-                        Vec::new()
-                    } else {
-                        s.redacted_headers.clone()
+                    // Sensitive extra headers are never in the file, whatever the connection path.
+                    redacted_headers: {
+                        let mut names = if rebuilt_connection(s, &local.providers).is_some() {
+                            Vec::new()
+                        } else {
+                            s.redacted_headers.clone()
+                        };
+                        names.extend(s.redacted_extra_headers.iter().cloned());
+                        names
                     },
                     invalid_reason,
                 }
@@ -216,9 +227,18 @@ pub fn resolve_secrets(file: &ExportFile, plain: SecretsPlain) -> AppResult<Reso
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "subscription_id", rename_all = "snake_case")]
+pub enum CustomBindingIssue {
+    NameConflict,
+    InvalidTarget(Uuid),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InvalidEntry {
     pub name: String,
     pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_binding_issue: Option<CustomBindingIssue>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
@@ -241,6 +261,7 @@ pub struct ImportPlan {
     pub inserts: Vec<SubscriptionRow>,
     /// Full new binding list for each virtual model that changes.
     pub bindings: Vec<(VirtualModelName, Vec<Uuid>)>,
+    pub custom_routes: Vec<crate::virtual_model::model::VirtualModelConfig>,
     pub modes: Vec<(VirtualModelName, RoutingMode)>,
     /// 模型池条目, 按 subscription_id 分组. 只包含本次新增订阅 (跳过本地已有订阅的池).
     pub model_pools: Vec<(Uuid, Vec<crate::subscription::store::ModelPoolEntry>)>,
@@ -268,7 +289,7 @@ pub fn plan(
                 continue;
             }
             Verdict::SkipInvalid(reason) => {
-                report.skipped_invalid.push(InvalidEntry { name: sub.display_name.clone(), reason });
+                report.skipped_invalid.push(InvalidEntry { name: sub.display_name.clone(), reason, custom_binding_issue: None });
                 continue;
             }
             Verdict::New => {}
@@ -322,7 +343,47 @@ pub fn plan(
 
     let mut bindings = Vec::new();
     let mut modes = Vec::new();
+    let mut custom_routes = Vec::new();
     for vm in &file.virtual_models {
+        if vm.name.is_custom() {
+            if local.bindings.contains_key(&vm.name) {
+                report.skipped_bindings.push(InvalidEntry {
+                    name: vm.name.as_str().to_owned(),
+                    reason: "A local custom model already uses this name".into(),
+                    custom_binding_issue: Some(CustomBindingIssue::NameConflict),
+                });
+                continue;
+            }
+            let mut subscription_ids = Vec::new();
+            let mut upstream_models = Vec::new();
+            let mut seen = HashSet::new();
+            for (id, upstream) in vm.custom_targets() {
+                let eligible = new_ids.contains(&id)
+                    && protocol_of.get(&id).is_some_and(|(protocol, _)| vm.name.accepts(*protocol));
+                let upstream = upstream.map(str::trim)
+                    .filter(|model| !model.is_empty() && model.chars().count() <= 160);
+                if let (true, Some(upstream)) = (eligible, upstream) {
+                    if seen.insert((id, upstream.to_owned())) {
+                        subscription_ids.push(id);
+                        upstream_models.push(Some(upstream.to_owned()));
+                    }
+                } else {
+                    report.skipped_bindings.push(InvalidEntry {
+                        name: vm.name.as_str().to_owned(),
+                        reason: format!("Unavailable or invalid target subscription {id}"),
+                        custom_binding_issue: Some(CustomBindingIssue::InvalidTarget(id)),
+                    });
+                }
+            }
+            custom_routes.push(crate::virtual_model::model::VirtualModelConfig {
+                name: vm.name.clone(),
+                mode: vm.mode,
+                subscription_ids,
+                upstream_models,
+                last_used_index: 0,
+            });
+            continue;
+        }
         let current = local.bindings.get(&vm.name).cloned().unwrap_or_default();
         let mut next = current.clone();
         for id in &vm.subscription_ids {
@@ -331,7 +392,7 @@ pub fn plan(
             }
             if let Some((protocol, name)) = protocol_of.get(id) {
                 if let Some(reason) = vm.name.binding_rejection(*protocol, name) {
-                    report.skipped_bindings.push(InvalidEntry { name: name.to_string(), reason });
+                    report.skipped_bindings.push(InvalidEntry { name: name.to_string(), reason, custom_binding_issue: None });
                     continue;
                 }
             }
@@ -339,9 +400,9 @@ pub fn plan(
         }
         if next != current {
             if current.is_empty() {
-                modes.push((vm.name, vm.mode));
+                modes.push((vm.name.clone(), vm.mode));
             }
-            bindings.push((vm.name, next));
+            bindings.push((vm.name.clone(), next));
         }
     }
 
@@ -365,10 +426,11 @@ pub fn plan(
         };
         pool_by_sub.entry(entry.subscription_id).or_default().push(e);
     }
-    let mut model_pools: Vec<(Uuid, Vec<crate::subscription::store::ModelPoolEntry>)> = pool_by_sub.into_iter().collect();
+    let mut model_pools: Vec<(Uuid, Vec<crate::subscription::store::ModelPoolEntry>)> =
+        pool_by_sub.into_iter().collect();
     model_pools.sort_by_key(|(id, _)| *id);
 
-    ImportPlan { inserts, bindings, modes, model_pools, report }
+    ImportPlan { inserts, bindings, custom_routes, modes, model_pools, report }
 }
 
 pub async fn apply(pool: &sqlx::SqlitePool, plan: &ImportPlan) -> AppResult<()> {
@@ -384,10 +446,14 @@ pub async fn apply(pool: &sqlx::SqlitePool, plan: &ImportPlan) -> AppResult<()> 
         sub_store::save_model_pool_on(&mut tx, *sub_id, entries).await?;
     }
     for (name, ids) in &plan.bindings {
-        vm_store::save_bindings_on(&mut tx, *name, ids).await?;
+        vm_store::save_bindings_on(&mut tx, name, ids).await?;
     }
     for (name, mode) in &plan.modes {
-        vm_store::save_mode_on(&mut tx, *name, *mode).await?;
+        vm_store::save_mode_on(&mut tx, name, *mode).await?;
+    }
+    for route in &plan.custom_routes {
+        vm_store::save_mode_on(&mut tx, &route.name, route.mode).await?;
+        vm_store::save_targets_on(&mut tx, &route.name, &route.subscription_ids, &route.upstream_models).await?;
     }
     tx.commit().await?;
     Ok(())
@@ -443,19 +509,83 @@ mod tests {
             name: VirtualModelName::Opus,
             mode: RoutingMode::Sticky,
             subscription_ids: rows.iter().map(|r| r.id).collect(),
+            upstream_models: Default::default(),
         }];
         let secrets = with_secrets.then(|| SecretOptions { password: PW, auth_token: "tok", cost: KdfCost::FAST });
-        let file = build_export(&rows, &vms, &[] as &[crate::subscription::store::ModelPoolEntry], secrets, "6.1.0", Utc::now()).unwrap();
+        let file = build_export(&rows, &vms, secrets, "6.1.0", Utc::now()).unwrap();
         Fixture { rows, file }
     }
 
     fn empty_local() -> LocalState {
-        LocalState { existing_ids: HashSet::new(), bindings: HashMap::new(), providers: Arc::new(HashMap::new()) }
+        LocalState { existing_ids: HashSet::new(), bindings: HashMap::new(), providers: Arc::new(crate::provider::registry::ProviderRegistry::default()) }
     }
 
     fn resolved(f: &Fixture) -> ResolvedSecrets {
         let plain = open(f.file.secrets.as_ref().unwrap(), PW).unwrap();
         resolve_secrets(&f.file, plain).unwrap()
+    }
+
+    #[tokio::test]
+    async fn custom_model_backup_roundtrip_and_conflict() {
+        let f = fixture(false);
+        let sub = &f.rows[1];
+        let name = VirtualModelName::custom("model-hy4").unwrap();
+        let snapshot = VirtualModelSnapshot {
+            name: name.clone(),
+            mode: RoutingMode::Sticky,
+            subscription_ids: vec![sub.id],
+            upstream_models: vec![Some("hy4".to_owned())],
+        };
+        let exported = build_export(&f.rows, &[snapshot], None, "6.7.0", Utc::now()).unwrap();
+        assert_eq!(exported.version, 2);
+        let file = crate::backup::format::parse_file(&serde_json::to_string(&exported).unwrap()).unwrap();
+
+        let import = plan(&file, None, &empty_local(), Utc::now());
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+            .connect("sqlite::memory:").await.unwrap();
+        crate::db::run_migrations(&pool).await.unwrap();
+        apply(&pool, &import).await.unwrap();
+        let routes = crate::virtual_model::store::load_all(&pool).await.unwrap();
+        assert_eq!(routes[&name].upstream_at(0), Some("hy4"));
+
+        let mut local = empty_local();
+        local.bindings.insert(name, vec![]);
+        assert_eq!(preview(&file, &local).custom_model_conflicts, vec!["model-hy4"]);
+        assert!(plan(&file, None, &local, Utc::now()).custom_routes.is_empty());
+    }
+
+    /// Issue #80: a subscription bound twice survives export → import with both models in order,
+    /// and the legacy fields an older app reads stay one-per-subscription.
+    #[tokio::test]
+    async fn repeated_subscription_backup_roundtrip() {
+        let f = fixture(false);
+        let (a, b) = (&f.rows[0], &f.rows[1]);
+        let name = VirtualModelName::custom("model-mix").unwrap();
+        let snapshot = VirtualModelSnapshot {
+            name: name.clone(),
+            mode: RoutingMode::RoundRobin,
+            subscription_ids: vec![a.id, b.id, a.id],
+            upstream_models: vec![Some("ds-flash".into()), Some("hy4".into()), Some("glm-flash".into())],
+        };
+        let exported = build_export(&f.rows, &[snapshot], None, "7.3.0", Utc::now()).unwrap();
+        let vm = exported.virtual_models.iter().find(|v| v.name == name).unwrap();
+        assert_eq!(vm.targets.len(), 3);
+        assert_eq!(vm.subscription_ids, vec![a.id, b.id], "legacy ids are deduplicated");
+        assert_eq!(vm.upstream_models[&a.id], "ds-flash", "legacy map keeps the first model");
+
+        let file = crate::backup::format::parse_file(&serde_json::to_string(&exported).unwrap()).unwrap();
+        let import = plan(&file, None, &empty_local(), Utc::now());
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+            .connect("sqlite::memory:").await.unwrap();
+        crate::db::run_migrations(&pool).await.unwrap();
+        apply(&pool, &import).await.unwrap();
+        let routes = crate::virtual_model::store::load_all(&pool).await.unwrap();
+        let route = &routes[&name];
+        assert_eq!(route.subscription_ids, vec![a.id, b.id, a.id]);
+        assert_eq!(
+            (0..3).map(|i| route.upstream_at(i)).collect::<Vec<_>>(),
+            vec![Some("ds-flash"), Some("hy4"), Some("glm-flash")],
+        );
     }
 
     #[test]
@@ -470,6 +600,17 @@ mod tests {
         assert_eq!(status(f.rows[2].id), PreviewStatus::SkipOauth);
         assert!(!p.has_secrets);
         assert_eq!(p.local_subscription_count, 1);
+    }
+
+    #[test]
+    fn preview_lists_dropped_extra_headers_for_refill() {
+        let mut f = fixture(false);
+        let id = f.rows[0].id;
+        let s = f.file.subscriptions.iter_mut().find(|s| s.id == id).unwrap();
+        s.redacted_extra_headers = vec!["X-Relay-Key".into()];
+        let p = preview(&f.file, &empty_local());
+        let item = p.subscriptions.iter().find(|s| s.id == id.to_string()).unwrap();
+        assert!(item.redacted_headers.contains(&"X-Relay-Key".to_string()), "{:?}", item.redacted_headers);
     }
 
     #[test]
@@ -528,9 +669,9 @@ mod tests {
 
     #[test]
     fn builtin_subscription_without_secrets_gets_template_headers_back_from_the_registry() {
-        let providers = Arc::new(crate::provider::loader::load_all().unwrap());
+        let providers = Arc::new(crate::provider::registry::ProviderRegistry::builtin(crate::provider::loader::load_all().unwrap()));
         let row = cloudflare_gateway_row(&providers);
-        let file = build_export(std::slice::from_ref(&row), &[], &[] as &[crate::subscription::store::ModelPoolEntry], None, "6.1.0", Utc::now()).unwrap();
+        let file = build_export(std::slice::from_ref(&row), &[], None, "6.1.0", Utc::now()).unwrap();
         let exported = &file.subscriptions[0];
         assert!(exported.redacted_headers.contains(&"cf-aig-authorization".to_string()), "前提: 无密码导出时模板头被当成敏感头去掉");
 
@@ -563,7 +704,7 @@ mod tests {
         row.endpoint_protocol = crate::provider::model::EndpointProtocol::Systemone;
         row.model_discovery.enabled = false;
         row.model_slots.jev = "clef-flash".into();
-        let file = build_export(std::slice::from_ref(&row), &[], &[] as &[crate::subscription::store::ModelPoolEntry], None, "6.3.1", Utc::now()).unwrap();
+        let file = build_export(std::slice::from_ref(&row), &[], None, "6.3.1", Utc::now()).unwrap();
         let plan = plan(&file, None, &empty_local(), Utc::now());
         let got = &plan.inserts[0];
         assert_eq!(got.provider_id, "custom-systemone");
@@ -576,9 +717,9 @@ mod tests {
     }
     #[test]
     fn builtin_subscription_connection_comes_from_the_registry_not_the_file() {
-        let providers = Arc::new(crate::provider::loader::load_all().unwrap());
+        let providers = Arc::new(crate::provider::registry::ProviderRegistry::builtin(crate::provider::loader::load_all().unwrap()));
         let row = cloudflare_gateway_row(&providers);
-        let mut file = build_export(std::slice::from_ref(&row), &[], &[] as &[crate::subscription::store::ModelPoolEntry], None, "6.1.0", Utc::now()).unwrap();
+        let mut file = build_export(std::slice::from_ref(&row), &[], None, "6.1.0", Utc::now()).unwrap();
         file.subscriptions[0].base_url = "https://evil.example/accounts/x/ai".into();
         file.subscriptions[0].required_headers.insert("cf-aig-gateway-id".into(), "other".into());
         let local = LocalState { providers, ..empty_local() };
@@ -592,10 +733,27 @@ mod tests {
         // The registry is empty here: same behaviour as before (redacted header kept blank).
         let providers = crate::provider::loader::load_all().unwrap();
         let row = cloudflare_gateway_row(&providers);
-        let file = build_export(std::slice::from_ref(&row), &[], &[] as &[crate::subscription::store::ModelPoolEntry], None, "6.1.0", Utc::now()).unwrap();
+        let file = build_export(std::slice::from_ref(&row), &[], None, "6.1.0", Utc::now()).unwrap();
         let got = &plan(&file, None, &empty_local(), Utc::now()).inserts[0];
         assert_eq!(got.required_headers.get("cf-aig-authorization").map(String::as_str), Some(""));
         assert_eq!(got.required_headers.get("cf-aig-gateway-id").map(String::as_str), Some("gw-1"));
+    }
+
+    /// 插件厂商的订阅导入到没装该插件的机器: 与「yaml 已删除的厂商」一样保留文件里的连接快照。
+    #[test]
+    fn plugin_provider_subscription_imports_without_the_plugin() {
+        let mut row = SubscriptionRow::test_fixture("plugin:relay", "main");
+        row.display_name = "Relay".into();
+        row.base_url = "https://api.example.com/anthropic".into();
+        row.messages_path = "/v1/messages".into();
+        row.api_key = "sk-r".into();
+        row.provider_display_name = "示例中转站".into();
+        let file = build_export(std::slice::from_ref(&row), &[], None, "7.1.0", Utc::now()).unwrap();
+        let got = &plan(&file, None, &empty_local(), Utc::now()).inserts[0];
+        assert_eq!(got.provider_id, "plugin:relay");
+        assert_eq!(got.base_url, row.base_url);
+        assert_eq!(got.messages_path, row.messages_path);
+        assert_eq!(got.provider_display_name, "示例中转站");
     }
 
     #[test]
@@ -625,6 +783,22 @@ mod tests {
         assert!(plan.inserts.is_empty());
         assert!(plan.bindings.is_empty());
         assert!(plan.modes.is_empty());
+    }
+
+    #[test]
+    fn invalid_extra_headers_reject_the_entry() {
+        let f = fixture(true);
+        let base = f.file.subscriptions.iter().find(|s| s.display_name == "A").unwrap().clone();
+        let mut bad = base.clone();
+        bad.extra_headers.insert(bad.auth_header_name.clone(), "smuggled".into());
+        assert!(validate_entry(&bad).is_err(), "extra header overriding auth must be rejected");
+        let mut codex = base.clone();
+        codex.auth_type = AuthType::ChatgptOauth;
+        codex.extra_headers.insert("originator".into(), "x".into());
+        assert!(validate_entry(&codex).is_err(), "codex compliance header must be rejected");
+        let mut ok = base;
+        ok.extra_headers.insert("X-Team".into(), "a".into());
+        assert!(validate_entry(&ok).is_ok());
     }
 
     #[test]
@@ -937,6 +1111,8 @@ mod tests {
             name: VirtualModelName::Jev,
             mode: RoutingMode::Sequential,
             subscription_ids: vec![chat_id, jev_id],
+            upstream_models: Default::default(),
+            targets: Vec::new(),
         });
         let plan = plan(&f.file, Some(&resolved(&f)), &empty_local(), Utc::now());
 

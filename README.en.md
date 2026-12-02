@@ -26,13 +26,20 @@
   <a href="https://ccrouter.app" target="_blank" rel="noopener">🌐 Official Site ccrouter.app</a>
 </p>
 
-> 🔧 **Modded fork**: this repo is a modified (2nd-gen) fork of [cc-router](https://github.com/finch-xu/cc-router). On top of all upstream features it adds:
->
-> - **Capability-class model pools** — 5 virtual models (vision / llm / multimodal / speech / embedding) outside the classic four-slot system; each pool VM has a dedicated three-button scheduler (Sequential / Round-robin / Session affinity — Round-robin tries only chain-head model per subscription for silky even distribution) and six-button reorder (up / down / top / bottom / shuffle / reverse); failures auto-demote to chain tail
-> - **Fail-and-switch subscriptions** — **all errors trigger failover** (including 401/403 Auth errors); failed models sink to chain tail and persist to DB; Retry-After cooldown + global retry cap prevent infinite retry loops; exhausted chain automatically moves to next subscription
-> - **Scheduled enable windows** — pool subscriptions can be configured with weekday + time-slot enable windows; subscriptions auto-deactivate outside their windows
->
-> See [Modded Features](#modded-features).
+<table align="center">
+  <tr>
+    <td align="center" valign="middle">
+      <a href="https://github.com/finch-xu/cc-router-community" target="_blank" rel="noopener">
+        <img src="assets/sparrow-bakery.svg" alt="Sparrow Bakery" width="220" />
+      </a>
+    </td>
+    <td align="left" valign="middle">
+      <strong>Sparrow Bakery · cc-router Community Creator Hub</strong><br />
+      The plugin store catalog and community creator hub for data-only UI themes, receipt themes, and AI plugin-building skills.<br />
+      <a href="https://github.com/finch-xu/cc-router-community" target="_blank" rel="noopener">https://github.com/finch-xu/cc-router-community</a>
+    </td>
+  </tr>
+</table>
 
 A locally-running LLM aggregation gateway with a desktop GUI, zero-code setup: bundle your scattered `Token Plan`, `Coding Plan`, and LLM API quotas into a single virtual Plan, and plug it into Claude Code, Claude Desktop App, OpenClaw, OpenCode, Codex and more —— save money! save tokens! 100% local!
 
@@ -75,6 +82,7 @@ Highlights:
 - **Three outbound protocols, every subscription in one router** — 24 built-in provider presets (DeepSeek, Qwen, Kimi, MiMo, MiniMax, GLM, Claude, OpenAI, Gemini, …), plus any Anthropic / OpenAI / Gemini-compatible endpoint you bring yourself
 - **Pool every token you have** — sequential / round-robin / session-affinity dispatch with automatic switching and failover
 - **Usage receipts** — export your token usage as a "supermarket receipt" in one click, handy for sharing or keeping records
+- **Sparrow Bakery plugin hub** — built-in data-only plugin store and creator hub supporting UI themes, receipt themes, provider definitions, pricing tables, routing/redaction rules, and alert notifiers — never executes code; see [Sparrow Bakery](#sparrow-bakery)
 - **Fully translated UI** — 简体中文 / 繁體中文 / English / 日本語, follows your system locale or pick manually in Settings
 - **Desktop, web and terminal UIs** — besides the desktop GUI, open the exact same management UI in a browser via the [Web UI](#web-ui-optional-off-by-default), or use the [terminal UI (TUI)](#terminal-ui-optional-off-by-default) to manage subscriptions and watch live routing and request logs from the command line
 - **Virtual model aliases** — each of fable / opus / sonnet / haiku accepts multiple names; for opus that's `model-opus` / `claude-opus-4-7` / `anthropic/model-opus` / `anthropic/claude-opus-4-7`, all routed to the same virtual model — pick whatever naming your tool prefers
@@ -84,11 +92,14 @@ Highlights:
 <table align="center">
   <tr>
     <td align="center" width="50%"><img src="assets/screenshots/en/routing.png" alt="cc-router live routing page" /><br /><sub><b>Live routing</b> · see where every request flows</sub></td>
-    <td align="center" width="50%"><img src="assets/screenshots/en/models.png" alt="cc-router virtual model configuration page" /><br /><sub><b>Virtual models</b> · drag to set subscription priority</sub></td>
+    <td align="center" width="50%"><img src="assets/screenshots/en/models.png" alt="cc-router virtual model configuration page" /><br /><sub><b>Virtual models</b> · drag priority and time-based routing</sub></td>
   </tr>
   <tr>
-    <td align="center" width="50%"><img src="assets/screenshots/en/logs.png" alt="cc-router request logs page" /><br /><sub><b>Request logs</b> · model, latency and tokens per request</sub></td>
+    <td align="center" width="50%"><img src="assets/screenshots/en/logs.png" alt="cc-router request log detail page" /><br /><sub><b>Request detail</b> · route, timing and token breakdown</sub></td>
     <td align="center" width="50%"><img src="assets/screenshots/en/receipts.png" alt="cc-router usage receipts page" /><br /><sub><b>Usage receipts</b> · export token usage as a receipt</sub></td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2"><img src="assets/screenshots/en/sparrow-bakery.png" alt="cc-router Sparrow Bakery community plugin store" /><br /><sub><b>Sparrow Bakery</b> · community plugin store and creator hub</sub></td>
   </tr>
   <tr>
     <td align="center" width="50%"><img src="assets/screenshots/en/tui-overview.png" alt="cc-router terminal UI overview" /><br /><sub><b>Terminal UI overview</b> · subscription health and quotas at a glance</sub></td>
@@ -185,7 +196,8 @@ The three chat entry points share the same subscriptions, virtual models, quotas
 - This is the primary inbound: requests are passed through verbatim with no protocol translation, so thinking, `output_config.effort`, `cache_control`, images and tool calls all keep their native Anthropic semantics.
 - The full Claude Code env example is in "Using with Claude Code" above; Claude Desktop needs local HTTPS, see the [setup guide](https://ccrouter.app/docs/claude-desktop-integration/).
 - Session affinity keys on the `x-claude-code-session-id` header first, then `metadata.user_id`.
-- With "Forward client headers" enabled on a subscription's edit page, whitelisted headers such as `anthropic-beta` / `anthropic-version` are forwarded to that upstream as-is; set per subscription, off by default.
+- Each subscription has a "Header forwarding" setting on its edit page: don't forward / Claude Code preset / allowlist / denylist / forward all. Official Anthropic subscriptions default to the Claude Code preset (`anthropic-*`, `x-claude-code-*`, …); everything else defaults to not forwarding. Credential headers are never forwarded in any mode. Subscriptions can also add custom headers.
+- Auto mode's server-side classifier is only provided by the official Anthropic upstream. If any slot Claude Code uses routes to a third-party provider, Claude Code shows "this session isn't eligible"; set `CLAUDE_CODE_AUTO_MODE_SERVER=0` to silence it (billing is unchanged).
 
 </details>
 
@@ -362,7 +374,23 @@ Keep the same virtual model in your client while cc-router switches each subscri
 
 **Virtual models: subscriptions, model mappings, and active hours**
 
-![cc-router time-based virtual model routing and active hours preview](assets/screenshots/en/virtual-model-schedules.png)
+![cc-router time-based virtual model routing and active hours preview](assets/screenshots/en/models.png)
+
+### Sparrow Bakery
+
+**Sparrow Bakery** is cc-router's built-in community plugin store and creator hub for customizing the look, receipts, and proxy behavior. **Every plugin is purely declarative data (colors, templates, configs, and rules) and never runs code.**
+
+- **Six plugin types** —
+  - **UI themes**: custom color palettes, shapes, textures, and fonts, with live "Try on" preview before installing
+  - **Receipt themes**: custom usage receipt layouts, styles, and fonts (such as the community "Sparrow Bakery" slip)
+  - **Providers**: community-maintained provider endpoints and model discovery definitions (OAuth providers remain built-in only)
+  - **Pricing**: model pricing tables for cost estimation across Request logs and Statistics
+  - **Rules**: declarative routing and request rewriting (send side tasks to cheaper models, redact secrets/PII before sending upstream, set or clamp sampling/reasoning parameters, etc.), with dry-run testing against recent request logs; starts disabled until manually enabled
+  - **Notifiers**: webhook and push templates for alerts and daily usage summaries via Bark, DingTalk, Feishu, Telegram, Slack, ntfy, and more (never sends API keys, prompts, or headers); starts disabled until configured and tested
+- **Three ways to install** — open **Sparrow Bakery** in the desktop sidebar to install one-click from the community catalog, install from a GitHub link (pinned to a specific commit so upstream edits are never pulled automatically), or load from a local folder. The Web UI lets you browse and use installed plugins; installing and uninstalling happen in the desktop app.
+- **Build your own** — the community repository [cc-router-community](https://github.com/finch-xu/cc-router-community) ships full specs, examples, and an AI plugin-building kit so you can create and submit plugins easily.
+
+![cc-router Sparrow Bakery community plugin store and creator hub](assets/screenshots/en/sparrow-bakery.png)
 
 ## FAQ & Use Cases
 
@@ -486,19 +514,6 @@ Get-NetTCPConnection -LocalPort 1420 -State Listen |
 ## Adding a new provider
 
 If you use **Claude Code**, this repo ships a `SKILL` named `new-provider`. Run it with the official docs URL or endpoint info of the target provider, and it will scaffold the YAML and wire up the related changes for you.
-
-## Modded Features
-
-- **Capability-class model pools** — besides the classic four slots (fable/opus/sonnet/haiku + fallback + jev), five new capability virtual models are added: `model-vision` (image/video generation), `model-llm` (LLM / text-only), `model-multimodal` (all-modality translation), `model-speech` (speech), `model-embedding` (embeddings), routed through an independent model-pool path. You can create a "pool subscription" with a plain API key and maintain a model chain per capability: multiple models per category are ordered by priority, and a failure automatically demotes the failed model to the tail (persisted), fully isolated from the classic four-slot subscriptions. Subscription ordering is managed with six buttons per row (up / down / move to top / move to bottom / shuffle / reverse). Each capability virtual model has its own explicit three-button scheduler selector (Sequential / Round-robin / Session affinity), matching the UX of the classic slot cards. Behavior per mode under pool chains:
-  - **Sequential**: same subscription's chain is tried one by one; only moves to the next subscription after the entire chain is exhausted (best for a single trusted provider)
-  - **Round-robin**: each subscription only tries the first model of its chain — failure immediately switches to the next subscription, ensuring requests spread evenly across all providers; failed model sinks to tail for next time
-  - **Session affinity**: pinned subscription's chain is tried one by one; falls back to round-robin order after exhaustion (keeps the session on the pinned subscription's backups first)
-- **Fail and switch subscriptions** — **all errors trigger failover** (including 401/403 Auth errors); failed models auto-sink to chain tail and persist to DB; upstream Retry-After cooldown (30s ~ 30min) plus a global retry cap (15) prevent infinite retries; exhausted pool chain automatically continues to next subscription.
-- **Scheduled enable windows** (pool subscriptions) — configure "enable windows" by weekday + time range; outside them the subscription is automatically disabled, useful for off-peak usage or enabling a given provider only during specific hours.
-
-## About the upstream
-
-This repo is a modified (2nd-gen) fork of [cc-router](https://github.com/finch-xu/cc-router) (author [finch-xu](https://github.com/finch-xu/cc-router)). Everything else comes from the upstream, under the same MIT license.
 
 ## License
 

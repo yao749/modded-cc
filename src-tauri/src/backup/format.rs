@@ -11,13 +11,14 @@ use crate::provider::model::{
     SystemoneWire,
 };
 use crate::subscription::model::{ModelSlots, OAuthMetadata, SlotEfforts, SubscriptionRow};
+use crate::subscription::header_policy::{HeaderPolicy, HeaderPolicyMode};
 use crate::subscription::quota::TokenQuotas;
 use crate::subscription::schedule::{EnableWindow, SlotSchedules};
 use crate::virtual_model::model::{RoutingMode, VirtualModelName};
 
 pub const FORMAT: &str = "cc-router-export";
 /// Bump only on incompatible changes; additive optional fields keep the version.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const FIELD_API_KEY: &str = "api_key";
 
 pub fn header_field(name: &str) -> String {
@@ -65,6 +66,9 @@ pub struct ExportSubscription {
     pub slot_efforts: SlotEfforts,
     #[serde(default)]
     pub slot_schedules: SlotSchedules,
+    /// 包月 / 按量; 老文件没有 = 按量
+    #[serde(default)]
+    pub billing: crate::subscription::model::Billing,
     #[serde(default)]
     pub token_quotas: TokenQuotas,
     pub enabled: bool,
@@ -77,8 +81,21 @@ pub struct ExportSubscription {
     pub required_headers: BTreeMap<String, String>,
     #[serde(default)]
     pub forward_headers: Vec<String>,
+    /// Pre-026 switch. Still written (`mode != none`) so older app versions importing a
+    /// new file keep roughly the same behavior; only read when `header_policy` is absent.
     #[serde(default)]
     pub forward_client_headers: bool,
+    /// Client-header forwarding policy; absent in files from before migration 026.
+    #[serde(default)]
+    pub header_policy: Option<HeaderPolicy>,
+    /// User-defined outbound headers. Names that look sensitive are never exported
+    /// (no secret slot for them), see `subscription_to_export`.
+    #[serde(default)]
+    pub extra_headers: BTreeMap<String, String>,
+    /// Names of sensitive extra headers left out of the file; the import preview
+    /// lists them so the user knows to fill them in again.
+    #[serde(default)]
+    pub redacted_extra_headers: Vec<String>,
     /// 端点协议快照; 旧导出文件没有该字段, 按对话协议 (messages) 处理。
     #[serde(default)]
     pub endpoint_protocol: EndpointProtocol,
@@ -97,10 +114,10 @@ pub struct ExportSubscription {
     pub provider_icon: String,
     #[serde(default)]
     pub is_user_defined: bool,
-    /// 路由分组: classic / pool. 默认 classic 兼容老导出文件.
+    /// 路由分组 (classic / pool); 旧导出文件没有该字段, 默认 classic。
     #[serde(default)]
     pub routing_group: String,
-    /// 订阅级定时开关窗口 (能力池订阅用). 默认空兼容老导出文件.
+    /// 能力池订阅的定时开关; 旧导出文件没有该字段, 默认空 (无定时限制)。
     #[serde(default)]
     pub enable_windows: Vec<EnableWindow>,
     /// Whether the source row had a non-empty api_key. Local models (Ollama etc.) legitimately
@@ -142,6 +159,33 @@ pub struct ExportVirtualModel {
     pub mode: RoutingMode,
     #[serde(default)]
     pub subscription_ids: Vec<Uuid>,
+    /// 旧形状: 每个订阅一个上游模型。7.3 起仍然写 (按订阅去重、取第一条), 给旧版本导入用。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub upstream_models: BTreeMap<Uuid, String>,
+    /// 自定义模型的完整目标列表 (按位置; 同一订阅可出现多次, issue #80)。非空时导入以它为准,
+    /// 忽略上面两个旧字段; 旧版本不认识它, 会退回旧字段。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<ExportRouteTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportRouteTarget {
+    pub subscription_id: Uuid,
+    pub upstream_model_id: String,
+}
+
+impl ExportVirtualModel {
+    /// 自定义模型的目标列表 (订阅, 上游模型), 按位置。新字段优先, 否则由旧字段还原。
+    pub fn custom_targets(&self) -> Vec<(Uuid, Option<&str>)> {
+        if !self.targets.is_empty() {
+            return self.targets.iter()
+                .map(|t| (t.subscription_id, Some(t.upstream_model_id.as_str())))
+                .collect();
+        }
+        self.subscription_ids.iter()
+            .map(|id| (*id, self.upstream_models.get(id).map(String::as_str)))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -237,6 +281,7 @@ pub fn subscription_to_export(row: &SubscriptionRow) -> (ExportSubscription, Ext
         model_slots,
         slot_efforts,
         slot_schedules,
+        billing,
         token_quotas,
         enabled,
         is_auth_failed: _, // runtime state
@@ -249,7 +294,8 @@ pub fn subscription_to_export(row: &SubscriptionRow) -> (ExportSubscription, Ext
         auth_header_format,
         required_headers,
         forward_headers,
-        forward_client_headers,
+        header_policy,
+        extra_headers,
         endpoint_protocol,
         url_params,
         systemone_wire,
@@ -282,6 +328,7 @@ pub fn subscription_to_export(row: &SubscriptionRow) -> (ExportSubscription, Ext
         model_slots: model_slots.clone(),
         slot_efforts: slot_efforts.clone(),
         slot_schedules: slot_schedules.clone(),
+        billing: *billing,
         token_quotas: token_quotas.clone(),
         enabled: *enabled,
         created_at: *created_at,
@@ -291,7 +338,18 @@ pub fn subscription_to_export(row: &SubscriptionRow) -> (ExportSubscription, Ext
         auth_header_format: auth_header_format.clone(),
         required_headers: plain_headers,
         forward_headers: forward_headers.clone(),
-        forward_client_headers: *forward_client_headers,
+        forward_client_headers: header_policy.mode != HeaderPolicyMode::None,
+        header_policy: Some(header_policy.clone()),
+        extra_headers: extra_headers
+            .iter()
+            .filter(|(k, _)| !is_sensitive_header(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        redacted_extra_headers: extra_headers
+            .keys()
+            .filter(|k| is_sensitive_header(k))
+            .cloned()
+            .collect(),
         endpoint_protocol: *endpoint_protocol,
         url_params: url_params.clone(),
         systemone_wire: *systemone_wire,
@@ -332,6 +390,7 @@ pub fn export_to_row(
         model_slots: sub.model_slots.clone(),
         slot_efforts: sub.slot_efforts.clone(),
         slot_schedules: sub.slot_schedules.clone(),
+        billing: sub.billing,
         token_quotas: sub.token_quotas.clone(),
         enabled,
         is_auth_failed: false,
@@ -344,7 +403,11 @@ pub fn export_to_row(
         auth_header_format: sub.auth_header_format.clone(),
         required_headers,
         forward_headers: sub.forward_headers.clone(),
-        forward_client_headers: sub.forward_client_headers,
+        header_policy: sub
+            .header_policy
+            .clone()
+            .unwrap_or_else(|| HeaderPolicy::from_legacy_flag(sub.forward_client_headers)),
+        extra_headers: sub.extra_headers.clone(),
         endpoint_protocol: sub.endpoint_protocol,
         url_params: sub.url_params.clone(),
         systemone_wire: sub.systemone_wire,
@@ -401,7 +464,7 @@ pub fn parse_file(text: &str) -> crate::error::AppResult<ExportFile> {
         return Err(AppError::BadRequest("文件里有重复的订阅 id".into()));
     }
     let mut names = HashSet::new();
-    if !file.virtual_models.iter().all(|v| names.insert(v.name)) {
+    if !file.virtual_models.iter().all(|v| names.insert(&v.name)) {
         return Err(AppError::BadRequest("文件里有重复的虚拟模型".into()));
     }
     Ok(file)
@@ -433,6 +496,7 @@ mod tests {
             url: "https://bal.example/balance".into(),
             method: BalanceHttpMethod::Get,
             parser: BalanceParser::Deepseek,
+            json: None,
             cache_ttl_minutes: 10,
         };
         assert_eq!(
@@ -460,6 +524,7 @@ mod tests {
             url: "https://a.example/user/balance".into(),
             method: BalanceHttpMethod::Get,
             parser: BalanceParser::Deepseek,
+            json: None,
             cache_ttl_minutes: 10,
         };
         assert_eq!(
@@ -562,12 +627,32 @@ mod tests {
     }
 
     #[test]
+    fn legacy_backup_maps_forward_flag_to_policy() {
+        let row = SubscriptionRow::test_fixture("deepseek", "default");
+        let (exp, _) = subscription_to_export(&row);
+        let mut v = serde_json::to_value(&exp).unwrap();
+        let obj = v.as_object_mut().unwrap();
+        obj.remove("header_policy");
+        obj.remove("extra_headers");
+        obj.insert("forward_client_headers".into(), serde_json::Value::Bool(true));
+        let legacy: ExportSubscription = serde_json::from_value(v).unwrap();
+        let back = export_to_row(&legacy, String::new(), BTreeMap::new(), true, Utc::now());
+        assert_eq!(back.header_policy.mode, HeaderPolicyMode::ClaudeCode);
+        assert!(back.extra_headers.is_empty());
+    }
+
+    #[test]
     fn row_roundtrips_through_export_entry() {
         let mut row = SubscriptionRow::test_fixture("deepseek", "default");
         row.base_url = "https://api.deepseek.com/anthropic".into();
         row.display_name = "主号".into();
         row.enabled = false;
-        row.forward_client_headers = true;
+        row.header_policy = HeaderPolicy {
+            mode: HeaderPolicyMode::Allowlist,
+            names: vec!["x-team".into(), "x-trace-*".into()],
+        };
+        row.extra_headers.insert("X-Team".into(), "platform".into());
+        row.extra_headers.insert("X-Session-Token".into(), "secret-must-not-export".into());
         row.is_auth_failed = true;
         row.last_error_message = Some("boom".into());
         let (exp, secrets) = subscription_to_export(&row);
@@ -579,7 +664,17 @@ mod tests {
         assert_eq!(back.api_key, row.api_key);
         assert_eq!(back.base_url, row.base_url);
         assert_eq!(back.enabled, row.enabled);
-        assert_eq!(back.forward_client_headers, row.forward_client_headers);
+        assert_eq!(back.header_policy, row.header_policy);
+        assert_eq!(back.extra_headers.get("X-Team").map(String::as_str), Some("platform"));
+        assert!(
+            !back.extra_headers.contains_key("X-Session-Token"),
+            "sensitive extra header must not travel in plaintext"
+        );
+        assert_eq!(
+            exp.redacted_extra_headers,
+            vec!["X-Session-Token".to_string()],
+            "dropped names are recorded so the import preview can ask for them"
+        );
         assert_eq!(back.created_at.timestamp_millis(), row.created_at.timestamp_millis());
         assert_eq!(back.updated_at, now);
         assert!(!back.is_auth_failed, "运行状态不随文件迁移");

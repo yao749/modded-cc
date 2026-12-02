@@ -2,10 +2,11 @@
 
 use std::time::Instant;
 
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chrono::Utc;
+use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use tauri::Emitter;
 use tracing::{info, warn};
@@ -37,6 +38,7 @@ use crate::proxy::oauth_dispatch::{
     self, OAuthDispatchError,
 };
 use crate::proxy::overloaded;
+use crate::proxy::response_headers;
 use crate::proxy::retry::{classify_response, ShouldRetry};
 use crate::proxy::effort_log::{
     client_effort_of, gemini_effort_log, gemini_interactions_effort_log, kiro_effort_log,
@@ -49,17 +51,14 @@ use crate::proxy::sanitize::{
 use crate::proxy::sse;
 use crate::proxy::upstream;
 use crate::state::AppState;
-use crate::subscription::model::SlotEfforts;
+use crate::subscription::model::{SubscriptionRow, SubscriptionRuntime};
+use crate::subscription::schedule::WallClock;
 use crate::subscription::state_machine;
-use crate::virtual_model::scheduler::build_candidate_order;
+use crate::virtual_model::model::RouteTarget;
+use crate::virtual_model::scheduler::{build_candidate_order, provides_slot_at};
 use crate::virtual_model::{RoutingMode, VirtualModelName};
 
 pub(crate) const ERROR_BODY_LIMIT: usize = 4096;
-
-/// 全局 attempt 上限. 一个请求跨所有订阅 × 所有模型最多尝试这么多次.
-/// 超过就直接返回 503, 防止链太长或全挂时客户端无限等待.
-/// 取值 15: 2 订阅 × 7 模型链 + 安全垫 ≈ 最坏 14 次.
-pub(crate) const MAX_TOTAL_ATTEMPTS: u32 = 15;
 
 /// 翻译类 provider 在 yaml 未声明 reasoning 字段时的兜底 effort.
 /// 与 openai-codex.yaml / google-ai-studio.yaml / openai.yaml 默认值保持一致。
@@ -73,7 +72,7 @@ pub(crate) fn provider_reasoning_defaults(
     provider_id: &str,
 ) -> (bool, Option<String>) {
     state
-        .providers
+        .providers()
         .get(provider_id)
         .map(|p| (p.expose_reasoning, p.default_reasoning_effort.clone()))
         .unwrap_or((true, Some(DEFAULT_REASONING_EFFORT.into())))
@@ -84,20 +83,64 @@ pub(crate) fn provider_reasoning_defaults(
 /// `fallback` / `jev` 虚拟模型透传原始 model、不走 slot 映射 ([`VirtualModelName::slot`] 对 Fallback
 /// 返回 Sonnet 只是为了满足签名), 因此**没有**对应槽位 → 恒 None, 让 fallback/jev 请求的 effort
 /// 完全不被干预。抽成独立函数是为了让这条不变式可单测。
-fn slot_forced_effort(slot_efforts: &SlotEfforts, vm_name: VirtualModelName) -> Option<String> {
-    if vm_name.is_fallback() || vm_name.is_jev() {
-        return None;
-    }
-    slot_efforts.get(vm_name.slot()).map(str::to_string)
+///
+/// 槽位设了时段规则时, 命中规则自带的思考强度优先, 否则用槽位级的值 (见
+/// [`SubscriptionRow::slot_effort_at`]); 与改写 model 用同一个 `clock`。
+fn slot_forced_effort(
+    row: &SubscriptionRow,
+    vm_name: VirtualModelName,
+    clock: WallClock,
+) -> Option<String> {
+    let slot = vm_name.four_slot()?;
+    row.slot_effort_at(slot, clock).map(str::to_string)
 }
 
-/// 分析请求体里实际用到哪些输入模态.
-/// 遍历 messages 数组, 逐个检查 content blocks 的 type 字段:
-///   - OpenAI chat_completions: { type: "image_url" } → image
-///   - OpenAI responses: input 里含 image_url / input_image → image
-///   - 同时检查 audio 相关 type
-///   - v6.5 新增 document 检测: block type 含 file/document, 或 URL 扩展名匹配
-///     pdf/docx/pptx/xlsx/html/md/txt → document
+/// 槽位此刻 (按时段规则求值后) 没有模型时的跳过原因, 503 摘要直接上屏。
+const NO_SLOT_MODEL_NOW: &str = "此时段未配置模型";
+
+/// 503 摘要里一条订阅的不可用原因。顺序: 定时窗口外 → 限额 → 此时段未配置模型
+/// (仅当状态本身可调度、只是四槽此刻没有模型) → 状态名。
+pub(crate) fn unavailable_reason(
+    g: &SubscriptionRuntime,
+    vm: VirtualModelName,
+    now: DateTime<Utc>,
+    clock: WallClock,
+) -> String {
+    if !g.row.enable_scheduled(clock) {
+        return format!(
+            "定时窗口外 (周{} {:02}:{:02})",
+            clock.weekday,
+            clock.minute / 60,
+            clock.minute % 60,
+        );
+    }
+    if let Some(p) = g.row.token_quotas.first_exceeded(&g.quota_usage, now) {
+        return format!("已达 {} token 限额", p.label_zh());
+    }
+    if g.is_dispatchable(now) && !provides_slot_at(&g.row, &vm, clock) {
+        return NO_SLOT_MODEL_NOW.to_string();
+    }
+    format!("{:?}", g.state)
+}
+
+/// 四槽虚拟模型此刻要发给该订阅的真实模型。`Ok(None)` = fallback / jev, 由调用方走原有改写逻辑;
+/// `Err` = 此刻该槽位没有模型, 跳过这个候选 (scheduler 已按同一 `clock` 过滤, 这里兜调度之后
+/// 订阅被编辑的窗口)。
+pub(crate) fn candidate_model_or_skip(
+    row: &SubscriptionRow,
+    vm: VirtualModelName,
+    clock: WallClock,
+) -> Result<Option<String>, &'static str> {
+    match vm.four_slot() {
+        None => Ok(None),
+        Some(slot) => row
+            .slot_model_at(slot, clock)
+            .map(|m| Some(m.to_string()))
+            .ok_or(NO_SLOT_MODEL_NOW),
+    }
+}
+
+/// 判断请求体里实际用到了哪些输入模态, 供能力池按模型声明的 supported_inputs 过滤。
 /// 返回 body 里实际出现过的模态集合 (可能为空).
 fn detect_request_inputs(body: &serde_json::Value) -> Vec<&'static str> {
     use serde_json::Value;
@@ -118,7 +161,7 @@ fn detect_request_inputs(body: &serde_json::Value) -> Vec<&'static str> {
         // 普通 URL: 看最后一个点后的扩展名
         lower.rsplit('.').next().map(|ext| DOC_EXTS.contains(&ext)).unwrap_or(false)
     }
-    fn mark_doc_if_url<'a>(out: &mut Vec<&'static str>, url: Option<&'a str>) {
+    fn mark_doc_if_url(out: &mut Vec<&'static str>, url: Option<&str>) {
         if let Some(u) = url {
             if is_doc_url(u) && !out.contains(&"document") {
                 out.push("document");
@@ -130,22 +173,18 @@ fn detect_request_inputs(body: &serde_json::Value) -> Vec<&'static str> {
     if let Some(msgs) = body.pointer("/messages").and_then(Value::as_array) {
         for msg in msgs {
             let Some(content) = msg.get("content") else { continue };
-            // content 为 string: 纯文本, 跳过
             if content.is_string() { continue; }
-            // content 为 array: 遍历 blocks
             if let Some(blocks) = content.as_array() {
                 for block in blocks {
                     let Some(block_type) = block.get("type").and_then(Value::as_str) else { continue };
                     match block_type {
-                        "image_url" | "image" => if !out.contains(&"image") { out.push("image"); },
-                        "input_image" => if !out.contains(&"image") { out.push("image"); },
+                        "image_url" | "image" | "input_image" => if !out.contains(&"image") { out.push("image"); },
                         "audio" | "audio_url" | "input_audio" => if !out.contains(&"audio") { out.push("audio"); },
                         "file_url" | "file" | "document" => {
                             if !out.contains(&"document") { out.push("document"); }
                         }
                         _ => {}
                     }
-                    // 兜底: block 里的 url 字段若指向文档扩展名, 也标记 document
                     mark_doc_if_url(&mut out, block.get("url").and_then(Value::as_str));
                 }
             }
@@ -204,10 +243,13 @@ pub(crate) fn route_attempt_payload(
     payload
 }
 
-pub(crate) fn emit_attempt_started(state: &AppState, sub_id: Uuid, vm_name: VirtualModelName) {
-    let _ = state
-        .app_handle
-        .emit("route_attempt_started", route_attempt_payload(sub_id, vm_name, None));
+/// 开始事件额外带客户端与用途, 实时路由页据此让粒子从对应客户端出发、区分后台任务。
+/// 结束事件不带: 页面以 `live_request` (请求日志条目) 作为完成信号, 它有完整数据。
+pub(crate) fn emit_attempt_started(state: &AppState, sub_id: Uuid, vm_name: VirtualModelName, ctx: &ClientContext) {
+    let mut payload = route_attempt_payload(sub_id, vm_name, None);
+    payload["client_tool"] = ctx.info.tool.map_or(serde_json::Value::Null, Into::into);
+    payload["purpose"] = serde_json::to_value(ctx.tools.purpose.kind).unwrap_or_default();
+    let _ = state.app_handle.emit("route_attempt_started", payload);
 }
 
 pub(crate) fn emit_attempt_finished(state: &AppState, sub_id: Uuid, vm_name: VirtualModelName, success: bool) {
@@ -229,76 +271,14 @@ pub(crate) fn jev_only_via_systemone(vm_name: VirtualModelName) -> Option<Respon
     })
 }
 
-/// 路由模式门禁: 读取 settings.routing_mode, 检查当前虚拟名范式是否匹配.
-/// - 能力池范式 (model-llm 等): **永远放行** —— 模型池是独立体系, 有自己的订阅/页面,
-///   不随 routing_mode 关闭 (2026-10-23 修订, 原为两套互斥).
-/// - Jev (Both): 两套都放行.
-/// - 四槽范式: pool 模式下拦截 (400 + 清晰指引); slots 模式 (默认 + 脏值) 放行.
-pub(crate) fn routing_mode_gate(
-    vm_name: VirtualModelName,
-    routing_mode: &str,
-) -> Option<Response> {
-    use crate::virtual_model::model::RoutingParadigm;
-
-    let paradigm = vm_name.paradigm();
-    // 池范式与 Jev 不受模式影响: 池是独立体系, 任何模式下都能用
-    if matches!(paradigm, RoutingParadigm::Pool | RoutingParadigm::Both) {
-        return None;
-    }
-    let effective_mode = match routing_mode {
-        "pool" => "pool",
-        _ => "slots", // 默认 + 脏值兜底
-    };
-
-    match (effective_mode, paradigm) {
-        ("pool", RoutingParadigm::Slots) => {
-            // pool 模式下用户发了 model-opus / model-sonnet 等旧名
-            let hint = vm_name.as_str();
-            let alternatives = if vm_name.is_fallback() {
-                "model-fallback 不支持 pool 模式, 请明确选择 model-llm / model-vision / model-multimodal / model-speech / model-embedding"
-            } else {
-                "请改用 model-llm / model-vision / model-multimodal / model-speech / model-embedding, 或在设置里切换回四槽模式"
-            };
-            Some(crate::proxy::handler::error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                &format!(
-                    "当前为能力分类池模式 (settings.routing_mode=pool), 「{hint}」属于四槽范式. \
-{alternatives}."
-                ),
-            ))
-        }
-        _ => None, // 范式匹配 → 放行
-    }
-}
-
-/// 把一次 attempt 的 dispatch 错误翻译成 (状态机事件, 是否值得 failover)。
-/// **所有错误都切换**: Auth(401/403) 也标记 retryable, 让请求自动 failover 到下一家。
-/// 虽然 Auth 错误切了也白切 (同一个坏 key 所有订阅都 Auth 失败), 但这样至少不会卡死
-/// 在第一条订阅, 503 summary 会列出所有订阅的真实失败原因方便排查。
-fn dispatch_err_to_event(err: &OAuthDispatchError) -> (state_machine::Event, bool) {
-    match err {
-        OAuthDispatchError::Auth(_) => (
-            state_machine::Event::HttpStatus(401),
-            true, // 所有错误都切换 ✅
-        ),
-        OAuthDispatchError::Upstream { status, .. } => {
-            let s = status.unwrap_or(502);
-            let retryable = matches!(classify_response(s, None), ShouldRetry::Yes(_));
-            (
-                state_machine::Event::HttpStatus(s),
-                retryable,
-            )
-        }
-    }
-}
-
-/// 池链失败降序 (方案 B): chain 模式下某模型的 attempt 失败后, 把它在该能力链的
-/// priority 挪到链尾并落库 — 下一次请求它排到最后, 不再每次从坏模型开始撞墙。
-/// 无论错误可否重试都降序 (403 AccessDenied 这类模型级永久限制正需要它)。
-/// 写失败只记日志: 降序是尽力而为的优化, 不能反过来影响本次请求的失败处理;
-/// 四槽/兜底请求 capability 为 None, 直接跳过。
-async fn demote_pool_chain_model(state: &AppState, sub_id: Uuid, capability: Option<&str>, model: &str) {
+/// 池链失败降序: chain 模式下某模型的 attempt 失败后, 把它在该能力链的 priority 挪到链尾
+/// 并落库 — 下一次请求它排到最后, 不再每次从坏模型开始撞墙。
+async fn demote_pool_chain_model(
+    state: &AppState,
+    sub_id: Uuid,
+    capability: Option<&str>,
+    model: &str,
+) {
     let Some(cap) = capability else { return };
     if let Err(e) =
         crate::subscription::store::demote_pool_model(&state.db, sub_id, cap, model).await
@@ -307,13 +287,7 @@ async fn demote_pool_chain_model(state: &AppState, sub_id: Uuid, capability: Opt
     }
 }
 
-/// 四槽模式下: 把失败的订阅挪到虚拟模型配置的订阅列表末尾.
-/// 下次请求时 scheduler::build_candidate_order 会从新顺序构建候选,
-/// 失败的订阅自然排在后面, 健康的先试. 与池模式的 demote_pool_chain_model 对称.
-///
-/// 同时重置 last_used_index: RoundRobin/Sticky 模式的轮询起点是 (last+1) % n,
-/// 如果不重置, 刚被降序的订阅可能因为索引没更新而继续"看起来"在队首被先试到.
-/// 重置后下次从 pos 1 扫新顺序, 被降序的订阅在末尾自然排最后.
+/// 四槽模式下: 把失败的订阅挪到虚拟模型配置的订阅列表末尾, 并重置轮询索引。
 async fn demote_slot_subscription(state: &AppState, vm_name: &VirtualModelName, sub_id: Uuid) {
     let mut guard = state.virtual_models.write().await;
     if let Some(cfg) = guard.get_mut(vm_name) {
@@ -326,17 +300,15 @@ async fn demote_slot_subscription(state: &AppState, vm_name: &VirtualModelName, 
     }
 }
 
-/// 统一降序入口: 池模式挪模型到链尾, 四槽模式挪订阅到队尾.
-/// 每个 dispatch 分支的 retryable 错误路径都调这个, 避免各自判断 chain_mode.
+/// 统一降序入口: 池模式挪模型到链尾, 四槽模式挪订阅到队尾。
 async fn demote_failed_subject(
     state: &AppState,
     vm_name: &VirtualModelName,
     sub_id: Uuid,
-    chain_mode: bool,
     chain_capability: Option<&str>,
     real_model: &str,
 ) {
-    if chain_mode {
+    if chain_capability.is_some() {
         demote_pool_chain_model(state, sub_id, chain_capability, real_model).await;
     } else {
         demote_slot_subscription(state, vm_name, sub_id).await;
@@ -346,50 +318,153 @@ async fn demote_failed_subject(
 pub async fn dispatch(
     state: &AppState,
     model: &str,
-    request_body: Value,
+    mut request_body: Value,
     client_headers: HeaderMap,
     is_streaming: bool,
     ctx: &ClientContext,
 ) -> AppResult<Response> {
-    // 1. 解析虚拟模型; 非三个虚拟名走 fallback（透传原始 model）
-    let vm_name = VirtualModelName::parse(model).unwrap_or(VirtualModelName::Fallback);
-    let is_fallback = vm_name.is_fallback();
-    let is_capability_based = vm_name.is_capability_based();
+    // 联网搜索插件 (spec 2026-11-28 §4): 客户端直接写 `model-<搜索插件 id>` 时只收搜索请求;
+    // 有启用的搜索插件时, 搜索子请求在规则钩子之后被接管。
+    let search_registry = state.search();
+    let explicit_search = search_registry.by_vm_name(model).cloned();
+    let search_shape = if explicit_search.is_some() || search_registry.has_active() {
+        crate::proxy::search_fulfill::search_shape(ctx.entry_kind, &request_body)
+    } else {
+        None
+    };
+    if let (Some(p), None) = (&explicit_search, &search_shape) {
+        return Ok(crate::proxy::handler::error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            &format!("{} 只接收联网搜索请求 (tools 里只有一个 web_search 工具)", p.vm_name()),
+        ));
+    }
 
-    if let Some(resp) = jev_only_via_systemone(vm_name) {
+    let mut vm_config = {
+        let models = state.virtual_models.read().await;
+        let Some(config) = crate::virtual_model::model::VirtualModelConfig::resolve(&models, model) else {
+            return Ok(overloaded::response(VirtualModelName::Fallback, &[]));
+        };
+        config.clone()
+    };
+    let mut vm_name = vm_config.name.clone();
+    if let Some(resp) = jev_only_via_systemone(vm_name.clone()) {
         return Ok(resp);
     }
 
-    // 2. 获取候选订阅顺序
-    let vm_config = {
-        let guard = state.virtual_models.read().await;
-        match guard.get(&vm_name) {
-            Some(cfg) => cfg.clone(),
-            None => {
-                return Ok(overloaded::response(vm_name, &[]));
+    // 规则插件: route 钩子 (改道 / 拒绝) + request 钩子 (改 Anthropic 形态的 body, 只应用一次)。
+    // 任一插件求值出错只跳过该插件并记入 plugins_applied, 请求照常发出; reject 是唯一能让请求失败的动作。
+    let ctx_with_plugins: Option<ClientContext> = {
+        let rules = state.rules();
+        if rules.is_empty() {
+            None
+        } else {
+            let (weekday, minute) = crate::plugins::rules::local_weekday_minute();
+            let facts = cc_router_plugin_spec::rules_engine::Facts {
+                purpose: ctx.tools.purpose.kind.as_str(),
+                purpose_guessed: ctx.tools.purpose.guessed,
+                virtual_model: crate::plugins::rules::vm_short_name(&vm_name),
+                client_tool: ctx.info.tool.unwrap_or("unknown"),
+                entry: crate::plugins::rules::entry_rule_name(ctx.entry_kind),
+                model,
+                weekday,
+                minute,
+            };
+            match rules.evaluate_pipeline(facts, &mut request_body) {
+                crate::plugins::rules::PipelineRulesOutcome::Reject { message, .. } => {
+                    return Ok(crate::proxy::handler::error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        &message,
+                    ));
+                }
+                crate::plugins::rules::PipelineRulesOutcome::Continue { redirected_to, applied } => {
+                    if let Some(target_vm) = redirected_to {
+                        let models = state.virtual_models.read().await;
+                        if let Some(cfg) = models.get(&target_vm) {
+                            vm_config = cfg.clone();
+                            vm_name = vm_config.name.clone();
+                        }
+                    }
+                    crate::plugins::rules::serialize_applied(&applied).map(|json| ClientContext {
+                        plugins_applied: Some(json),
+                        ..ctx.clone()
+                    })
+                }
             }
         }
     };
+    let ctx = ctx_with_plugins.as_ref().unwrap_or(ctx);
+
+    let search_ctx: ClientContext;
+    let ctx = match (search_shape, explicit_search.or_else(|| search_registry.active().cloned())) {
+        (Some(shape), Some(plugin)) => {
+            use cc_router_plugin_spec::search_plugin::BackendKind;
+            if !plugin.is_active() {
+                return Ok(crate::proxy::search_fulfill::failure_response(
+                    &shape,
+                    &request_body,
+                    model,
+                    is_streaming,
+                    "联网搜索插件未启用或参数不完整",
+                ));
+            }
+            match plugin.backend() {
+                BackendKind::Api => {
+                    return Ok(crate::proxy::search_fulfill::fulfill_api(
+                        state,
+                        &plugin,
+                        &shape,
+                        &request_body,
+                        model,
+                        is_streaming,
+                        ctx,
+                    )
+                    .await);
+                }
+                BackendKind::Model => match crate::proxy::search_fulfill::model_route(state, &plugin, &mut request_body).await {
+                    Ok(cfg) => {
+                        vm_config = cfg;
+                        vm_name = vm_config.name.clone();
+                        search_ctx = crate::proxy::search_fulfill::with_applied(ctx, &plugin, None);
+                        &search_ctx
+                    }
+                    Err(e) => {
+                        tracing::warn!(plugin = %plugin.plugin_id, error = %e, "联网搜索插件无法转交模型");
+                        return Ok(crate::proxy::search_fulfill::failure_response(&shape, &request_body, model, is_streaming, &e));
+                    }
+                },
+            }
+        }
+        _ => ctx,
+    };
+    let is_fallback = vm_name.is_fallback();
+    // 能力分类池请求: 走 subscription_model_pool 的模型链, 与四槽调度分道。
+    let is_capability_based = vm_name.is_capability_based();
+    let chain_capability: Option<&'static str> =
+        vm_name.capability().map(|c| c.as_str());
     if vm_config.subscription_ids.is_empty() {
-        return Ok(overloaded::response(vm_name, &[]));
+        return Ok(overloaded::response(vm_name.clone(), &[]));
     }
 
     let now_instant = Instant::now();
-    let pinned: Option<Uuid> = match (vm_config.mode, ctx.session_key.as_deref()) {
+    let pinned: Option<RouteTarget> = match (vm_config.mode, ctx.session_key.as_deref()) {
         (RoutingMode::Sticky, Some(key)) => {
             let mut t = state
                 .session_affinity
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            t.get(vm_name, key, now_instant)
+            t.get(vm_name.clone(), key, now_instant)
         }
         _ => None,
     };
+    // 本次请求的本地挂钟时刻只取这一次: 调度过滤、每个 attempt (含 retry) 的 model 改写与
+    // 503 摘要都用它, 否则跨整点 / 半点的一瞬会出现「调度认为可用、改写时却没有模型」。
+    let clock = WallClock::now();
     let subs_map = state.subscriptions.read().await.clone();
-    // 分组隔离: classic VM 只扫 classic 订阅, pool VM 只扫 pool 订阅.
-    // 两边 query 各加一行 filter, 保证两组订阅互不连通.
+    // 分组隔离: classic VM 只扫 classic 订阅, pool VM 只扫 pool 订阅, 两组互不连通。
     let target_group: &str = if is_capability_based { "pool" } else { "classic" };
-    let subs_map = subs_map
+    let subs_map: std::collections::HashMap<_, _> = subs_map
         .into_iter()
         .filter(|(_, rt)| {
             rt.try_read()
@@ -397,41 +472,36 @@ pub async fn dispatch(
                 .unwrap_or(false)
         })
         .collect();
-    let order = build_candidate_order(&vm_config, &subs_map, Utc::now(), crate::subscription::schedule::WallClock::now(), pinned).await;
+    let order = build_candidate_order(&vm_config, &subs_map, Utc::now(), clock, pinned.as_ref()).await;
     drop(subs_map);
 
     if order.candidate_ids.is_empty() {
         let subs_map = state.subscriptions.read().await;
         let mut summary = Vec::new();
         let now = Utc::now();
-        let clock = crate::subscription::schedule::WallClock::now();
-        for sub_id in &vm_config.subscription_ids {
+        for sub_id in &vm_config.unique_subscription_ids() {
             if let Some(rt) = subs_map.get(sub_id) {
                 let g = rt.read().await;
-                let reason = if !g.row.enable_scheduled(clock) {
-                    format!(
-                        "定时窗口外 (周{} {:02}:{:02})",
-                        clock.weekday,
-                        clock.minute / 60,
-                        clock.minute % 60,
-                    )
-                } else {
-                    match g.row.token_quotas.first_exceeded(&g.quota_usage, now) {
-                        Some(p) => format!("已达 {} token 限额", p.label_zh()),
-                        None => format!("{:?}", g.state),
-                    }
-                };
+                let reason = unavailable_reason(&g, vm_name.clone(), now, clock);
                 summary.push(format!("- {}: {}", g.row.display_name, reason));
             }
         }
-        return Ok(overloaded::response_with_summary(vm_name, &summary));
+        state.notify.emit(crate::notify::NotifyEvent::RequestsAllFailed {
+            virtual_model: vm_name.as_str().to_string(),
+            count: 1,
+        });
+        return Ok(overloaded::response_with_summary(vm_name.clone(), &summary));
     }
 
-    // 轮询索引不再在这里推进 — pool VM 下 chosen_index 可能指向被 pipeline 跳过的订阅
-    // (无 pool 模型 / input mismatch 等), 改为在 sub_loop 里每次进入 candidate 时推进。
+    // 更新轮询索引（round_robin / sticky 未命中时；sticky 命中钉住返回 None 不前进）
+    if let Some(idx) = order.chosen_index {
+        let mut guard = state.virtual_models.write().await;
+        if let Some(cfg) = guard.get_mut(&vm_name) {
+            cfg.last_used_index = idx;
+        }
+    }
 
     let mut retry_count: u32 = 0;
-    let start = Instant::now();
     // 一次 dispatch 可能产生多个 attempt(每次 retry 一行日志)。每个 attempt 用独立 id,
     // 避免 PRIMARY KEY 冲突 + 让用户在 Logs 页能看到每次 retry 的具体错误。
     let dispatch_id = Uuid::new_v4();
@@ -450,24 +520,93 @@ pub async fn dispatch(
     let mut skipped_no_fallback_slot: Vec<String> = Vec::new();
     // systemone 订阅误入对话路径 (历史数据兜底) 时跳过, 同样记入 503 summary。
     let mut skipped_wrong_protocol: Vec<String> = Vec::new();
-    // 能力分类池下订阅未配置该能力模型时跳过
+    // 四槽此刻没有模型 (调度后订阅被编辑) 时跳过, 同样记入 503 summary。
+    let mut skipped_no_slot_model: Vec<String> = Vec::new();
+    // 透传路径上最近一次真实 attempt 的上游 4xx: 全部候选失败时原样回给客户端
+    // (Claude Code 的能力拒绝重试要匹配上游原文), 而不是换成 503 摘要。
+    // 每次真正发请求前清空, 所以只代表「最后一次尝试」。
+    let mut last_upstream_error: Option<response_headers::UpstreamError> = None;
+
+    // 本次请求已经真正发过请求的订阅。自定义模型里同一订阅可以绑多次 (不同上游模型, issue #80):
+    // 前一次尝试若让它进入 429 / 401 / 冷却, 同一请求里不再拿它的另一个模型去撞;
+    // 只是 5xx / 400 这类不改变可调度性的失败, 照常换它的下一个模型试。
+    let mut attempted: Vec<Uuid> = Vec::new();
+
+    // 能力池: 把每个候选订阅展开成「订阅 × 模型链」的尝试序列。
+    // 顺序/会话亲和模式在一个订阅内逐个 fallback; 轮询模式每个订阅只试链首模型,
+    // 失败后立即切换下一个订阅 (与 6.6 池语义一致)。
     let mut skipped_no_pool_model: Vec<String> = Vec::new();
-    // 能力分类池下模型声明的输入模态与请求体不兼容时跳过
     let mut skipped_input_mismatch: Vec<String> = Vec::new();
+    let candidates: Vec<(usize, Uuid, Option<String>)> = if is_capability_based {
+        let capability = chain_capability.unwrap_or("llm");
+        let body_inputs = detect_request_inputs(&request_body);
+        let body_has_image = body_inputs.contains(&"image");
+        let body_has_audio = body_inputs.contains(&"audio");
+        let body_has_document = body_inputs.contains(&"document");
+        let mut out = Vec::new();
+        for (position, sub_id) in order.candidates().collect::<Vec<_>>() {
+            let display_name = {
+                let subs = state.subscriptions.read().await;
+                match subs.get(&sub_id) {
+                    Some(rt) => rt.read().await.row.display_name.clone(),
+                    None => continue,
+                }
+            };
+            let raw = match crate::subscription::store::list_pool_models(&state.db, sub_id, capability).await {
+                Ok(c) if !c.is_empty() => c,
+                Ok(_) => {
+                    skipped_no_pool_model.push(display_name);
+                    continue;
+                }
+                Err(e) => {
+                    warn!(%sub_id, error = %e, "failed to query model pool chain");
+                    skipped_no_pool_model.push(display_name);
+                    continue;
+                }
+            };
+            let mut chain: Vec<String> = Vec::new();
+            for (model_name, supported_inputs) in raw {
+                let supports = |needle: &str| {
+                    supported_inputs
+                        .as_deref()
+                        .map(|v| v.iter().any(|s| s == needle))
+                        .unwrap_or(false)
+                };
+                if (body_has_image && !supports("image"))
+                    || (body_has_audio && !supports("audio"))
+                    || (body_has_document && !supports("document"))
+                {
+                    warn!(model = %model_name, "model pool entry input mismatch, dropping from chain");
+                    continue;
+                }
+                chain.push(model_name);
+            }
+            if chain.is_empty() {
+                skipped_input_mismatch.push(display_name);
+                continue;
+            }
+            if vm_config.mode == RoutingMode::RoundRobin {
+                out.push((position, sub_id, Some(chain.remove(0))));
+            } else {
+                for model_name in chain {
+                    out.push((position, sub_id, Some(model_name)));
+                }
+            }
+        }
+        out
+    } else {
+        order.candidates().map(|(p, s)| (p, s, None)).collect()
+    };
 
-    // 预分析请求体里实际用到的模态: 遍历 messages content blocks 看有没有 image_url / audio
-    let body_inputs = detect_request_inputs(&request_body);
-    let body_has_image = body_inputs.contains(&"image");
-    let body_has_audio = body_inputs.contains(&"audio");
-    let body_has_document = body_inputs.contains(&"document");
-
-    'sub_loop: for sub_id in order.candidate_ids {
-        // 推进轮询索引到当前 candidate 的全局位置 —— 无论后续是否被 continue 跳过,
-        // 都让 RoundRobin/Sticky 下次从更后面开始, 避免被跳过的订阅拖垮公平性
-        if let Some(idx) = vm_config.subscription_ids.iter().position(|s| *s == sub_id) {
+    for (position, sub_id, chain_model) in candidates {
+        // 池 VM: 轮询索引按「实际进入的候选」推进 (6.6 行为)。chosen_index 可能指向
+        // 随后被「无池模型 / 输入模态不匹配」跳过的订阅, 只靠上面的预写会把轮询
+        // 起点定在一个从未尝试过的订阅上; 无论后面是否被 continue 跳过都推进,
+        // 让 RoundRobin / Sticky 下次从更后面开始, 保证公平性。
+        if is_capability_based {
             let mut guard = state.virtual_models.write().await;
             if let Some(cfg) = guard.get_mut(&vm_name) {
-                cfg.last_used_index = idx;
+                cfg.last_used_index = position;
             }
         }
 
@@ -476,7 +615,11 @@ pub async fn dispatch(
             let subs_map = state.subscriptions.read().await;
             subs_map.get(&sub_id).cloned()
         };
-        let Some(rt) = rt else { continue 'sub_loop };
+        let Some(rt) = rt else { continue };
+        if attempted.contains(&sub_id) && !rt.read().await.is_dispatchable(Utc::now()) {
+            info!(%sub_id, position, "repeated subscription became unavailable earlier in this request; skipped");
+            continue;
+        }
 
         // 运行时守卫: systemone 订阅不进对话路径 (写入 / 导入已拦, 这里兜历史数据)。
         {
@@ -484,23 +627,31 @@ pub async fn dispatch(
             if !vm_name.accepts(g.row.endpoint_protocol) {
                 warn!(%sub_id, display_name = %g.row.display_name, "systemone subscription skipped on chat path");
                 skipped_wrong_protocol.push(g.row.display_name.clone());
-                continue 'sub_loop;
+                continue;
             }
         }
 
-        // 池链降序用: chain 模式下的能力分类名 (四槽/兜底请求为 None → 降序自动跳过)。
-        let chain_capability: Option<&'static str> = if is_capability_based {
-            Some(vm_name.capability().map(|c| c.as_str()).unwrap_or("llm"))
-        } else {
+        // 四槽: 此刻生效模型 (时段规则 → 默认); 没有则跳过此候选, 不发请求不计 retry。
+        // 能力池请求不走四槽, 由上面的模型链提供 real_model。
+        let slot_model = if is_capability_based {
             None
+        } else {
+            let g = rt.read().await;
+            match candidate_model_or_skip(&g.row, vm_name.clone(), clock) {
+                Ok(m) => m,
+                Err(reason) => {
+                    warn!(%sub_id, display_name = %g.row.display_name, reason, "candidate skipped: slot has no model at this time");
+                    skipped_no_slot_model.push(g.row.display_name.clone());
+                    continue;
+                }
+            }
         };
 
         // 从订阅 row snapshot 读取所有连接信息(snapshot 模型: 不再回查 state.providers)
-        let mut pool_chain: Option<Vec<(String, Option<Vec<String>>)>> = None;
         let (
             provider_id,
             endpoint_id,
-            mut real_model,
+            real_model,
             display_name,
             url,
             auth_header_name,
@@ -508,8 +659,10 @@ pub async fn dispatch(
             auth_header_value,
             api_key_raw,
             required_headers,
+            required_tagged,
+            source_hints,
             forward_headers,
-            forward_client_headers,
+            header_policy,
             auth_type,
             oauth_metadata,
             forced_effort,
@@ -517,76 +670,25 @@ pub async fn dispatch(
         ) = {
             let guard = rt.read().await;
             // fallback: 订阅配置了兜底槽则改写为槽值, 否则透传原始 model;
-            // 其他四个虚拟模型按 slot 映射。
+            // 其他四个虚拟模型用上面按时段求出的生效模型。
             let fallback_override: Option<String> = if is_fallback {
                 guard.row.model_slots.fallback_model().map(str::to_string)
             } else {
                 None
             };
-            let real_model = if is_fallback {
-                fallback_override
-                    .clone()
-                    .unwrap_or_else(|| model.to_string())
-            } else if is_capability_based {
-                let capability = chain_capability.unwrap_or("llm");
-                let raw_chain: Vec<(String, Option<Vec<String>>)> =
-                    match crate::subscription::store::list_pool_models(
-                        &state.db,
-                        guard.row.id,
-                        capability,
-                    )
-                    .await
-                    {
-                        Ok(c) if !c.is_empty() => c,
-                        Ok(_) => {
-                            skipped_no_pool_model.push(guard.row.display_name.clone());
-                            continue 'sub_loop;
-                        }
-                        Err(e) => {
-                            warn!(%sub_id, error = %e, "failed to query model pool chain");
-                            skipped_no_pool_model.push(guard.row.display_name.clone());
-                            continue 'sub_loop;
-                        }
-                    };
-                let valid_chain: Vec<(String, Option<Vec<String>>)> = raw_chain
-                    .into_iter()
-                    .filter(|(m, supported_inputs)| {
-                        let supports_image = supported_inputs
-                            .as_deref()
-                            .map(|v| v.iter().any(|s| s == "image"))
-                            .unwrap_or(false);
-                        let supports_audio = supported_inputs
-                            .as_deref()
-                            .map(|v| v.iter().any(|s| s == "audio"))
-                            .unwrap_or(false);
-                        let supports_document = supported_inputs
-                            .as_deref()
-                            .map(|v| v.iter().any(|s| s == "document"))
-                            .unwrap_or(false);
-                        if (body_has_image && !supports_image)
-                            || (body_has_audio && !supports_audio)
-                            || (body_has_document && !supports_document)
-                        {
-                            warn!(model=%m, "model pool entry input mismatch, dropping from chain");
-                            false
-                        } else {
-                            true
-                        }
-                    })
-                    .collect();
-                if valid_chain.is_empty() {
-                    skipped_input_mismatch.push(guard.row.display_name.clone());
-                    continue 'sub_loop;
-                }
-                pool_chain = Some(valid_chain);
-                String::new()
+            let real_model = if let Some(model_name) = chain_model.clone() {
+                model_name
             } else {
-                let slot = vm_name.slot();
-                guard.row.model_slots.get(slot).to_string()
+                match vm_config.upstream_at(position).map(str::to_owned).or(slot_model) {
+                    Some(m) => m,
+                    None => fallback_override
+                        .clone()
+                        .unwrap_or_else(|| model.to_string()),
+                }
             };
             // 订阅槽位级 forced effort: 用户给该订阅的该槽位固定了档位时, 丢弃客户端传入的
             // effort 强制使用它 (fallback 恒 None, 见 [`slot_forced_effort`])。
-            let forced_effort = slot_forced_effort(&guard.row.slot_efforts, vm_name);
+            let forced_effort = slot_forced_effort(&guard.row, vm_name.clone(), clock);
             (
                 guard.row.provider_id.clone(),
                 guard.row.endpoint_id.clone(),
@@ -598,8 +700,10 @@ pub async fn dispatch(
                 guard.row.auth_header_value(),
                 guard.row.api_key.clone(),
                 guard.row.resolved_required_headers(),
+                guard.row.resolved_required_headers_tagged(),
+                guard.row.source_hints(),
                 guard.row.forward_headers.clone(),
-                guard.row.forward_client_headers,
+                guard.row.header_policy.clone(),
                 guard.row.auth_type,
                 guard.row.oauth_metadata.clone(),
                 forced_effort,
@@ -623,7 +727,7 @@ pub async fn dispatch(
                 "translation-type subscription skipped under fallback (no fallback slot configured)"
             );
             skipped_no_fallback_slot.push(display_name.clone());
-            continue 'sub_loop;
+            continue;
         }
 
         // sticky: 候选真正被交付请求时才钉 (含 retry 切下家; 不弹回); 放在所有「跳过不试」的
@@ -634,44 +738,15 @@ pub async fn dispatch(
                     .session_affinity
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                t.pin(vm_name, key, sub_id, Instant::now());
+                let target = vm_config.target_at(position)
+                    .unwrap_or(RouteTarget { subscription_id: sub_id, upstream_model: None });
+                t.pin(vm_name.clone(), key, target, Instant::now());
             }
         }
-
-        // === dispatch 循环: chain 模式迭代整条链, 四槽模式只跑一次 ===
-        let chain_mode = pool_chain.is_some();
-        let mut chain_iter = pool_chain.take().unwrap_or_default().into_iter();
-        // 四槽模式: 每个订阅只交付一次 attempt。各分支里 retryable 的 `continue` 会回到
-        // 循环顶部, 第二次进入必须放手去下一个订阅 (与重构前 for 循环的语义一致) —
-        // 否则同一订阅同一模型会被无限重试: 没有重试上限, 请求永不返回, 还会把上游
-        // 和请求日志打爆。chain 模式不受影响 (走上面的 chain_iter 耗尽分支)。
-        let mut slot_attempted = false;
-
-        loop {
-            // 全局 attempt 上限: 跨所有订阅 × 所有模型累计. 超过直接放弃.
-            if retry_count >= MAX_TOTAL_ATTEMPTS {
-                info!(retry_count, "retry 次数达全局上限 {MAX_TOTAL_ATTEMPTS}, 放弃 dispatch");
-                break 'sub_loop;
-            }
-            if !chain_mode && slot_attempted {
-                break;
-            }
-            slot_attempted = true;
-            // chain 模式: 从链里取下一个模型覆盖 real_model
-            if let Some((model_name, _)) = chain_iter.next() {
-                real_model = model_name;
-                // RoundRobin + chain: 每个订阅只试 chain 第一个模型, 失败直接换订阅.
-                // 把 chain_iter 清空, 后续 continue 回来会自然落到"链已耗尽 → break"分支,
-                // 然后 dispatch_loop 闭合后的 continue 'sub_loop 接手去试下一个订阅.
-                // Sequential / Sticky 保留整条 chain 遍历, 在同订阅内 fallback 到备用模型.
-                if chain_mode && vm_config.mode == RoutingMode::RoundRobin {
-                    chain_iter = Vec::new().into_iter();
-                }
-            } else if chain_mode {
-                // chain 模式但链已耗尽 → 放弃此订阅
-                break;
-            }
-            // 四槽模式 + chain_iter None → real_model 保持快照层算好的值
+        attempted.push(sub_id);
+        last_upstream_error = None;
+        // Per-attempt timing includes auth/HTTP header wait, not previous retries.
+        let start = Instant::now();
 
         // ChatGPT OAuth 分支: 走独立的 dispatch + 翻译层 (proxy::oauth_dispatch).
         if matches!(auth_type, AuthType::ChatgptOauth) {
@@ -694,15 +769,20 @@ pub async fn dispatch(
                     yaml_default_effort.as_deref(),
                 ),
                 expose_reasoning: yaml_expose_reasoning,
+                prompt_cache_key: ctx
+                    .session_key
+                    .as_deref()
+                    .map(crate::proxy::session_key::derive_prompt_cache_key),
             };
 
-            emit_attempt_started(state, sub_id, vm_name);
+            emit_attempt_started(state, sub_id, vm_name.clone(), ctx);
+            let mut upstream_capture = crate::proxy::header_log::UpstreamHeaderCapture::default();
             let dispatch_res = oauth_dispatch::dispatch_oauth_attempt(
                 &state.http_client,
                 state.chatgpt_oauth.clone(),
                 sub_id,
-                oauth_refresh_token.clone(),
-                oauth_account_id.clone(),
+                oauth_refresh_token,
+                oauth_account_id,
                 url.clone(),
                 &oauth_body,
                 is_streaming,
@@ -710,15 +790,21 @@ pub async fn dispatch(
                 client_headers.clone(),
                 required_headers.clone(),
                 codex_extras,
+                &mut upstream_capture,
+                ctx.log_headers,
             )
             .await;
+            // 本 attempt 的 ctx 带上采集到的上游两组头, 之后所有日志行都从它取。
+            let attempt_ctx = ctx.with_upstream_headers(upstream_capture, &source_hints, &client_headers, start);
+            let ctx = &attempt_ctx;
 
+            let total_ms = start.elapsed().as_millis() as u64;
             match dispatch_res {
                 Ok(ok) => {
-                    emit_attempt_finished(state, sub_id, vm_name, true);
+                    emit_attempt_finished(state, sub_id, vm_name.clone(), true);
                     return Ok(oauth_dispatch::finalize_oauth_response(
                         ok,
-                        vm_name,
+                        vm_name.clone(),
                         attempt_id,
                         sub_id,
                         provider_id,
@@ -726,6 +812,7 @@ pub async fn dispatch(
                         real_model,
                         display_name,
                         retry_count,
+                        start,
                         state.request_log_tx.clone(),
                         state.event_log_tx.clone(),
                         state.db.clone(),
@@ -736,9 +823,16 @@ pub async fn dispatch(
                     ));
                 }
                 Err(err) => {
-                    emit_attempt_finished(state, sub_id, vm_name, false);
-                    let (event, retryable) = dispatch_err_to_event(&err);
-                    demote_failed_subject(state, &vm_name, sub_id, chain_mode, chain_capability, &real_model).await;
+                    emit_attempt_finished(state, sub_id, vm_name.clone(), false);
+                    let (event, retryable) = match &err {
+                        OAuthDispatchError::Auth(_) => (state_machine::Event::HttpStatus(401), false),
+                        OAuthDispatchError::Upstream { status, .. } => {
+                            let s = status.unwrap_or(502);
+                            let retryable =
+                                matches!(classify_response(s, None), ShouldRetry::Yes(_));
+                            (state_machine::Event::HttpStatus(s), retryable)
+                        }
+                    };
                     let _ = state_machine::apply(
                         &state.db,
                         &state.app_handle,
@@ -755,7 +849,7 @@ pub async fn dispatch(
                     let entry = RequestLogEntry {
                         id: attempt_id,
                         timestamp_ms: chrono::Utc::now().timestamp_millis(),
-                        virtual_model_name: vm_name,
+                        virtual_model_name: vm_name.clone(),
                         subscription_id: sub_id,
                         provider_id: provider_id.clone(),
                         endpoint_id: endpoint_id.clone(),
@@ -768,7 +862,8 @@ pub async fn dispatch(
                             _ => Some(401),
                         },
                         ttft_ms: None,
-                        total_latency_ms: Some(start.elapsed().as_millis() as u64),
+                        first_content_ms: None,
+                        total_latency_ms: Some(total_ms),
                         upstream_input_tokens: None,
                         upstream_output_tokens: None,
                         upstream_cache_creation: None,
@@ -776,6 +871,8 @@ pub async fn dispatch(
                         retry_count,
                         error_message: Some(err_msg.clone()),
                         upstream_response_body: Some(truncate_body(&err_msg, ERROR_BODY_LIMIT)),
+                        monitor_session: ctx.monitor_session(),
+                        trace_id: ctx.trace_id.clone(),
                         client_tool: ctx.info.tool,
                         client_user_agent: ctx.info.user_agent.clone(),
                         client_version: ctx.info.version.clone(),
@@ -787,13 +884,13 @@ pub async fn dispatch(
                         effort_source: effort_log.source,
                         upstream_effort: None,
                         tool_calls: ToolLogFields::request_only(&ctx.tools),
+                        headers: ctx.header_log(),
+                        net: ctx.net_log(),
+                        plugins_applied: ctx.plugins_applied.clone(),
                     };
                     let _ = state.request_log_tx.try_send(entry);
 
-                    if chain_mode {
-                        retry_count += 1;
-                        continue;
-                    }
+                    demote_failed_subject(state, &vm_name, sub_id, chain_capability, &real_model).await;
                     if retryable {
                         retry_count += 1;
                         continue;
@@ -814,7 +911,8 @@ pub async fn dispatch(
             let effort_log = kiro_effort_log(&request_body);
             let mut kiro_body = request_body.clone();
             kiro_body["model"] = Value::String(real_model.clone());
-            emit_attempt_started(state, sub_id, vm_name);
+            emit_attempt_started(state, sub_id, vm_name.clone(), ctx);
+            let mut upstream_capture = crate::proxy::header_log::UpstreamHeaderCapture::default();
             let dispatch_res = oauth_dispatch::dispatch_kiro_attempt(
                 &state.http_client,
                 state.kiro_oauth.clone(),
@@ -826,15 +924,21 @@ pub async fn dispatch(
                 forward_headers.clone(),
                 client_headers.clone(),
                 required_headers.clone(),
+                &mut upstream_capture,
+                ctx.log_headers,
             )
             .await;
+            // 本 attempt 的 ctx 带上采集到的上游两组头, 之后所有日志行都从它取。
+            let attempt_ctx = ctx.with_upstream_headers(upstream_capture, &source_hints, &client_headers, start);
+            let ctx = &attempt_ctx;
 
+            let total_ms = start.elapsed().as_millis() as u64;
             match dispatch_res {
                 Ok(ok) => {
-                    emit_attempt_finished(state, sub_id, vm_name, true);
+                    emit_attempt_finished(state, sub_id, vm_name.clone(), true);
                     return Ok(oauth_dispatch::finalize_kiro_response(
                         ok,
-                        vm_name,
+                        vm_name.clone(),
                         attempt_id,
                         sub_id,
                         provider_id,
@@ -842,6 +946,7 @@ pub async fn dispatch(
                         real_model,
                         display_name,
                         retry_count,
+                        start,
                         state.request_log_tx.clone(),
                         state.event_log_tx.clone(),
                         state.db.clone(),
@@ -852,9 +957,16 @@ pub async fn dispatch(
                     ));
                 }
                 Err(err) => {
-                    emit_attempt_finished(state, sub_id, vm_name, false);
-                    let (event, retryable) = dispatch_err_to_event(&err);
-                    demote_failed_subject(state, &vm_name, sub_id, chain_mode, chain_capability, &real_model).await;
+                    emit_attempt_finished(state, sub_id, vm_name.clone(), false);
+                    let (event, retryable) = match &err {
+                        OAuthDispatchError::Auth(_) => (state_machine::Event::HttpStatus(401), false),
+                        OAuthDispatchError::Upstream { status, .. } => {
+                            let s = status.unwrap_or(502);
+                            let retryable =
+                                matches!(classify_response(s, None), ShouldRetry::Yes(_));
+                            (state_machine::Event::HttpStatus(s), retryable)
+                        }
+                    };
                     let _ = state_machine::apply(
                         &state.db,
                         &state.app_handle,
@@ -871,7 +983,7 @@ pub async fn dispatch(
                     let entry = RequestLogEntry {
                         id: attempt_id,
                         timestamp_ms: chrono::Utc::now().timestamp_millis(),
-                        virtual_model_name: vm_name,
+                        virtual_model_name: vm_name.clone(),
                         subscription_id: sub_id,
                         provider_id: provider_id.clone(),
                         endpoint_id: endpoint_id.clone(),
@@ -884,7 +996,8 @@ pub async fn dispatch(
                             _ => Some(401),
                         },
                         ttft_ms: None,
-                        total_latency_ms: Some(start.elapsed().as_millis() as u64),
+                        first_content_ms: None,
+                        total_latency_ms: Some(total_ms),
                         upstream_input_tokens: None,
                         upstream_output_tokens: None,
                         upstream_cache_creation: None,
@@ -892,6 +1005,8 @@ pub async fn dispatch(
                         retry_count,
                         error_message: Some(err_msg.clone()),
                         upstream_response_body: Some(truncate_body(&err_msg, ERROR_BODY_LIMIT)),
+                        monitor_session: ctx.monitor_session(),
+                        trace_id: ctx.trace_id.clone(),
                         client_tool: ctx.info.tool,
                         client_user_agent: ctx.info.user_agent.clone(),
                         client_version: ctx.info.version.clone(),
@@ -903,13 +1018,13 @@ pub async fn dispatch(
                         effort_source: effort_log.source,
                         upstream_effort: None,
                         tool_calls: ToolLogFields::request_only(&ctx.tools),
+                        headers: ctx.header_log(),
+                        net: ctx.net_log(),
+                        plugins_applied: ctx.plugins_applied.clone(),
                     };
                     let _ = state.request_log_tx.try_send(entry);
 
-                    if chain_mode {
-                        retry_count += 1;
-                        continue;
-                    }
+                    demote_failed_subject(state, &vm_name, sub_id, chain_capability, &real_model).await;
                     if retryable {
                         retry_count += 1;
                         continue;
@@ -939,7 +1054,8 @@ pub async fn dispatch(
                 include_thoughts: yaml_expose_reasoning,
             };
 
-            emit_attempt_started(state, sub_id, vm_name);
+            emit_attempt_started(state, sub_id, vm_name.clone(), ctx);
+            let mut upstream_capture = crate::proxy::header_log::UpstreamHeaderCapture::default();
             let dispatch_res = gemini_dispatch::dispatch_gemini_attempt(
                 &state.http_client,
                 auth_header_value.clone(),
@@ -952,15 +1068,22 @@ pub async fn dispatch(
                 client_headers.clone(),
                 required_headers.clone(),
                 gemini_extras,
+                &mut upstream_capture,
+                ctx.log_headers,
+                &api_key_raw,
             )
             .await;
+            // 本 attempt 的 ctx 带上采集到的上游两组头, 之后所有日志行都从它取。
+            let attempt_ctx = ctx.with_upstream_headers(upstream_capture, &source_hints, &client_headers, start);
+            let ctx = &attempt_ctx;
 
+            let total_ms = start.elapsed().as_millis() as u64;
             match dispatch_res {
                 Ok(ok) => {
-                    emit_attempt_finished(state, sub_id, vm_name, true);
+                    emit_attempt_finished(state, sub_id, vm_name.clone(), true);
                     return Ok(gemini_dispatch::finalize_gemini_response(
                         ok,
-                        vm_name,
+                        vm_name.clone(),
                         attempt_id,
                         sub_id,
                         provider_id,
@@ -968,6 +1091,7 @@ pub async fn dispatch(
                         real_model,
                         display_name,
                         retry_count,
+                        start,
                         state.request_log_tx.clone(),
                         state.event_log_tx.clone(),
                         state.db.clone(),
@@ -978,9 +1102,16 @@ pub async fn dispatch(
                     ));
                 }
                 Err(err) => {
-                    emit_attempt_finished(state, sub_id, vm_name, false);
-                    let (event, retryable) = dispatch_err_to_event(&err);
-                    demote_failed_subject(state, &vm_name, sub_id, chain_mode, chain_capability, &real_model).await;
+                    emit_attempt_finished(state, sub_id, vm_name.clone(), false);
+                    let (event, retryable) = match &err {
+                        OAuthDispatchError::Auth(_) => (state_machine::Event::HttpStatus(401), false),
+                        OAuthDispatchError::Upstream { status, .. } => {
+                            let s = status.unwrap_or(502);
+                            let retryable =
+                                matches!(classify_response(s, None), ShouldRetry::Yes(_));
+                            (state_machine::Event::HttpStatus(s), retryable)
+                        }
+                    };
                     let _ = state_machine::apply(
                         &state.db,
                         &state.app_handle,
@@ -997,7 +1128,7 @@ pub async fn dispatch(
                     let entry = RequestLogEntry {
                         id: attempt_id,
                         timestamp_ms: chrono::Utc::now().timestamp_millis(),
-                        virtual_model_name: vm_name,
+                        virtual_model_name: vm_name.clone(),
                         subscription_id: sub_id,
                         provider_id: provider_id.clone(),
                         endpoint_id: endpoint_id.clone(),
@@ -1010,7 +1141,8 @@ pub async fn dispatch(
                             _ => Some(401),
                         },
                         ttft_ms: None,
-                        total_latency_ms: Some(start.elapsed().as_millis() as u64),
+                        first_content_ms: None,
+                        total_latency_ms: Some(total_ms),
                         upstream_input_tokens: None,
                         upstream_output_tokens: None,
                         upstream_cache_creation: None,
@@ -1018,6 +1150,8 @@ pub async fn dispatch(
                         retry_count,
                         error_message: Some(err_msg.clone()),
                         upstream_response_body: Some(truncate_body(&err_msg, ERROR_BODY_LIMIT)),
+                        monitor_session: ctx.monitor_session(),
+                        trace_id: ctx.trace_id.clone(),
                         client_tool: ctx.info.tool,
                         client_user_agent: ctx.info.user_agent.clone(),
                         client_version: ctx.info.version.clone(),
@@ -1029,13 +1163,13 @@ pub async fn dispatch(
                         effort_source: effort_log.source,
                         upstream_effort: None,
                         tool_calls: ToolLogFields::request_only(&ctx.tools),
+                        headers: ctx.header_log(),
+                        net: ctx.net_log(),
+                        plugins_applied: ctx.plugins_applied.clone(),
                     };
                     let _ = state.request_log_tx.try_send(entry);
 
-                    if chain_mode {
-                        retry_count += 1;
-                        continue;
-                    }
+                    demote_failed_subject(state, &vm_name, sub_id, chain_capability, &real_model).await;
                     if retryable {
                         retry_count += 1;
                         continue;
@@ -1073,7 +1207,8 @@ pub async fn dispatch(
                 None
             };
 
-            emit_attempt_started(state, sub_id, vm_name);
+            emit_attempt_started(state, sub_id, vm_name.clone(), ctx);
+            let mut upstream_capture = crate::proxy::header_log::UpstreamHeaderCapture::default();
             let dispatch_res = gemini_interactions_dispatch::dispatch_gemini_interactions_attempt(
                 &state.http_client,
                 auth_header_value.clone(),
@@ -1088,15 +1223,22 @@ pub async fn dispatch(
                 interactions_extras,
                 attempt_id,
                 dump_tx.clone(),
+                &mut upstream_capture,
+                ctx.log_headers,
+                &api_key_raw,
             )
             .await;
+            // 本 attempt 的 ctx 带上采集到的上游两组头, 之后所有日志行都从它取。
+            let attempt_ctx = ctx.with_upstream_headers(upstream_capture, &source_hints, &client_headers, start);
+            let ctx = &attempt_ctx;
 
+            let total_ms = start.elapsed().as_millis() as u64;
             match dispatch_res {
                 Ok(ok) => {
-                    emit_attempt_finished(state, sub_id, vm_name, true);
+                    emit_attempt_finished(state, sub_id, vm_name.clone(), true);
                     return Ok(gemini_interactions_dispatch::finalize_gemini_interactions_response(
                         ok,
-                        vm_name,
+                        vm_name.clone(),
                         attempt_id,
                         sub_id,
                         provider_id,
@@ -1104,6 +1246,7 @@ pub async fn dispatch(
                         real_model,
                         display_name,
                         retry_count,
+                        start,
                         state.request_log_tx.clone(),
                         state.event_log_tx.clone(),
                         state.db.clone(),
@@ -1115,9 +1258,16 @@ pub async fn dispatch(
                     ));
                 }
                 Err(err) => {
-                    emit_attempt_finished(state, sub_id, vm_name, false);
-                    let (event, retryable) = dispatch_err_to_event(&err);
-                    demote_failed_subject(state, &vm_name, sub_id, chain_mode, chain_capability, &real_model).await;
+                    emit_attempt_finished(state, sub_id, vm_name.clone(), false);
+                    let (event, retryable) = match &err {
+                        OAuthDispatchError::Auth(_) => (state_machine::Event::HttpStatus(401), false),
+                        OAuthDispatchError::Upstream { status, .. } => {
+                            let s = status.unwrap_or(502);
+                            let retryable =
+                                matches!(classify_response(s, None), ShouldRetry::Yes(_));
+                            (state_machine::Event::HttpStatus(s), retryable)
+                        }
+                    };
                     let _ = state_machine::apply(
                         &state.db,
                         &state.app_handle,
@@ -1134,7 +1284,7 @@ pub async fn dispatch(
                     let entry = RequestLogEntry {
                         id: attempt_id,
                         timestamp_ms: chrono::Utc::now().timestamp_millis(),
-                        virtual_model_name: vm_name,
+                        virtual_model_name: vm_name.clone(),
                         subscription_id: sub_id,
                         provider_id: provider_id.clone(),
                         endpoint_id: endpoint_id.clone(),
@@ -1147,7 +1297,8 @@ pub async fn dispatch(
                             _ => Some(401),
                         },
                         ttft_ms: None,
-                        total_latency_ms: Some(start.elapsed().as_millis() as u64),
+                        first_content_ms: None,
+                        total_latency_ms: Some(total_ms),
                         upstream_input_tokens: None,
                         upstream_output_tokens: None,
                         upstream_cache_creation: None,
@@ -1155,6 +1306,8 @@ pub async fn dispatch(
                         retry_count,
                         error_message: Some(err_msg.clone()),
                         upstream_response_body: Some(truncate_body(&err_msg, ERROR_BODY_LIMIT)),
+                        monitor_session: ctx.monitor_session(),
+                        trace_id: ctx.trace_id.clone(),
                         client_tool: ctx.info.tool,
                         client_user_agent: ctx.info.user_agent.clone(),
                         client_version: ctx.info.version.clone(),
@@ -1166,13 +1319,13 @@ pub async fn dispatch(
                         effort_source: effort_log.source,
                         upstream_effort: None,
                         tool_calls: ToolLogFields::request_only(&ctx.tools),
+                        headers: ctx.header_log(),
+                        net: ctx.net_log(),
+                        plugins_applied: ctx.plugins_applied.clone(),
                     };
                     let _ = state.request_log_tx.try_send(entry);
 
-                    if chain_mode {
-                        retry_count += 1;
-                        continue;
-                    }
+                    demote_failed_subject(state, &vm_name, sub_id, chain_capability, &real_model).await;
                     if retryable {
                         retry_count += 1;
                         continue;
@@ -1210,9 +1363,14 @@ pub async fn dispatch(
                 // DeepSeek /v1/responses 走独立方言 (明文 reasoning + placeholder 注入),
                 // 由订阅 URL / 真实模型名识别 —— custom-openai 无 yaml 可挂配置
                 dialect: detect_responses_dialect(&url, &real_model),
+                prompt_cache_key: ctx
+                    .session_key
+                    .as_deref()
+                    .map(crate::proxy::session_key::derive_prompt_cache_key),
             };
 
-            emit_attempt_started(state, sub_id, vm_name);
+            emit_attempt_started(state, sub_id, vm_name.clone(), ctx);
+            let mut upstream_capture = crate::proxy::header_log::UpstreamHeaderCapture::default();
             let dispatch_res = openai_responses_dispatch::dispatch_openai_responses_attempt(
                 &state.http_client,
                 api_key_raw.clone(),
@@ -1225,15 +1383,21 @@ pub async fn dispatch(
                 client_headers.clone(),
                 required_headers.clone(),
                 extras,
+                &mut upstream_capture,
+                ctx.log_headers,
             )
             .await;
+            // 本 attempt 的 ctx 带上采集到的上游两组头, 之后所有日志行都从它取。
+            let attempt_ctx = ctx.with_upstream_headers(upstream_capture, &source_hints, &client_headers, start);
+            let ctx = &attempt_ctx;
 
+            let total_ms = start.elapsed().as_millis() as u64;
             match dispatch_res {
                 Ok(ok) => {
-                    emit_attempt_finished(state, sub_id, vm_name, true);
+                    emit_attempt_finished(state, sub_id, vm_name.clone(), true);
                     return Ok(openai_responses_dispatch::finalize_openai_responses(
                         ok,
-                        vm_name,
+                        vm_name.clone(),
                         attempt_id,
                         sub_id,
                         provider_id,
@@ -1241,6 +1405,7 @@ pub async fn dispatch(
                         real_model,
                         display_name,
                         retry_count,
+                        start,
                         state.request_log_tx.clone(),
                         state.event_log_tx.clone(),
                         state.db.clone(),
@@ -1251,9 +1416,16 @@ pub async fn dispatch(
                     ));
                 }
                 Err(err) => {
-                    emit_attempt_finished(state, sub_id, vm_name, false);
-                    let (event, retryable) = dispatch_err_to_event(&err);
-                    demote_failed_subject(state, &vm_name, sub_id, chain_mode, chain_capability, &real_model).await;
+                    emit_attempt_finished(state, sub_id, vm_name.clone(), false);
+                    let (event, retryable) = match &err {
+                        OAuthDispatchError::Auth(_) => (state_machine::Event::HttpStatus(401), false),
+                        OAuthDispatchError::Upstream { status, .. } => {
+                            let s = status.unwrap_or(502);
+                            let retryable =
+                                matches!(classify_response(s, None), ShouldRetry::Yes(_));
+                            (state_machine::Event::HttpStatus(s), retryable)
+                        }
+                    };
                     let _ = state_machine::apply(
                         &state.db,
                         &state.app_handle,
@@ -1270,7 +1442,7 @@ pub async fn dispatch(
                     let entry = RequestLogEntry {
                         id: attempt_id,
                         timestamp_ms: chrono::Utc::now().timestamp_millis(),
-                        virtual_model_name: vm_name,
+                        virtual_model_name: vm_name.clone(),
                         subscription_id: sub_id,
                         provider_id: provider_id.clone(),
                         endpoint_id: endpoint_id.clone(),
@@ -1283,7 +1455,8 @@ pub async fn dispatch(
                             _ => Some(401),
                         },
                         ttft_ms: None,
-                        total_latency_ms: Some(start.elapsed().as_millis() as u64),
+                        first_content_ms: None,
+                        total_latency_ms: Some(total_ms),
                         upstream_input_tokens: None,
                         upstream_output_tokens: None,
                         upstream_cache_creation: None,
@@ -1291,6 +1464,8 @@ pub async fn dispatch(
                         retry_count,
                         error_message: Some(err_msg.clone()),
                         upstream_response_body: Some(truncate_body(&err_msg, ERROR_BODY_LIMIT)),
+                        monitor_session: ctx.monitor_session(),
+                        trace_id: ctx.trace_id.clone(),
                         client_tool: ctx.info.tool,
                         client_user_agent: ctx.info.user_agent.clone(),
                         client_version: ctx.info.version.clone(),
@@ -1302,13 +1477,13 @@ pub async fn dispatch(
                         effort_source: effort_log.source,
                         upstream_effort: None,
                         tool_calls: ToolLogFields::request_only(&ctx.tools),
+                        headers: ctx.header_log(),
+                        net: ctx.net_log(),
+                        plugins_applied: ctx.plugins_applied.clone(),
                     };
                     let _ = state.request_log_tx.try_send(entry);
 
-                    if chain_mode {
-                        retry_count += 1;
-                        continue;
-                    }
+                    demote_failed_subject(state, &vm_name, sub_id, chain_capability, &real_model).await;
                     if retryable {
                         retry_count += 1;
                         continue;
@@ -1344,7 +1519,8 @@ pub async fn dispatch(
                 expose_reasoning: yaml_expose_reasoning,
             };
 
-            emit_attempt_started(state, sub_id, vm_name);
+            emit_attempt_started(state, sub_id, vm_name.clone(), ctx);
+            let mut upstream_capture = crate::proxy::header_log::UpstreamHeaderCapture::default();
             let dispatch_res =
                 openai_chat_completions_dispatch::dispatch_openai_chat_completions_attempt(
                     &state.http_client,
@@ -1358,16 +1534,22 @@ pub async fn dispatch(
                     client_headers.clone(),
                     required_headers.clone(),
                     extras,
-                )
+                &mut upstream_capture,
+                ctx.log_headers,
+            )
                 .await;
+            // 本 attempt 的 ctx 带上采集到的上游两组头, 之后所有日志行都从它取。
+            let attempt_ctx = ctx.with_upstream_headers(upstream_capture, &source_hints, &client_headers, start);
+            let ctx = &attempt_ctx;
 
+            let total_ms = start.elapsed().as_millis() as u64;
             match dispatch_res {
                 Ok(ok) => {
-                    emit_attempt_finished(state, sub_id, vm_name, true);
+                    emit_attempt_finished(state, sub_id, vm_name.clone(), true);
                     return Ok(
                         openai_chat_completions_dispatch::finalize_openai_chat_completions(
                             ok,
-                            vm_name,
+                            vm_name.clone(),
                             attempt_id,
                             sub_id,
                             provider_id,
@@ -1375,6 +1557,7 @@ pub async fn dispatch(
                             real_model,
                             display_name,
                             retry_count,
+                            start,
                             state.request_log_tx.clone(),
                             state.event_log_tx.clone(),
                             state.db.clone(),
@@ -1386,9 +1569,18 @@ pub async fn dispatch(
                     );
                 }
                 Err(err) => {
-                    emit_attempt_finished(state, sub_id, vm_name, false);
-                    let (event, retryable) = dispatch_err_to_event(&err);
-                    demote_failed_subject(state, &vm_name, sub_id, chain_mode, chain_capability, &real_model).await;
+                    emit_attempt_finished(state, sub_id, vm_name.clone(), false);
+                    let (event, retryable) = match &err {
+                        OAuthDispatchError::Auth(_) => {
+                            (state_machine::Event::HttpStatus(401), false)
+                        }
+                        OAuthDispatchError::Upstream { status, .. } => {
+                            let s = status.unwrap_or(502);
+                            let retryable =
+                                matches!(classify_response(s, None), ShouldRetry::Yes(_));
+                            (state_machine::Event::HttpStatus(s), retryable)
+                        }
+                    };
                     let _ = state_machine::apply(
                         &state.db,
                         &state.app_handle,
@@ -1405,7 +1597,7 @@ pub async fn dispatch(
                     let entry = RequestLogEntry {
                         id: attempt_id,
                         timestamp_ms: chrono::Utc::now().timestamp_millis(),
-                        virtual_model_name: vm_name,
+                        virtual_model_name: vm_name.clone(),
                         subscription_id: sub_id,
                         provider_id: provider_id.clone(),
                         endpoint_id: endpoint_id.clone(),
@@ -1418,7 +1610,8 @@ pub async fn dispatch(
                             _ => Some(401),
                         },
                         ttft_ms: None,
-                        total_latency_ms: Some(start.elapsed().as_millis() as u64),
+                        first_content_ms: None,
+                        total_latency_ms: Some(total_ms),
                         upstream_input_tokens: None,
                         upstream_output_tokens: None,
                         upstream_cache_creation: None,
@@ -1426,6 +1619,8 @@ pub async fn dispatch(
                         retry_count,
                         error_message: Some(err_msg.clone()),
                         upstream_response_body: Some(truncate_body(&err_msg, ERROR_BODY_LIMIT)),
+                        monitor_session: ctx.monitor_session(),
+                        trace_id: ctx.trace_id.clone(),
                         client_tool: ctx.info.tool,
                         client_user_agent: ctx.info.user_agent.clone(),
                         client_version: ctx.info.version.clone(),
@@ -1437,13 +1632,13 @@ pub async fn dispatch(
                         effort_source: effort_log.source,
                         upstream_effort: None,
                         tool_calls: ToolLogFields::request_only(&ctx.tools),
+                        headers: ctx.header_log(),
+                        net: ctx.net_log(),
+                        plugins_applied: ctx.plugins_applied.clone(),
                     };
                     let _ = state.request_log_tx.try_send(entry);
 
-                    if chain_mode {
-                        retry_count += 1;
-                        continue;
-                    }
+                    demote_failed_subject(state, &vm_name, sub_id, chain_capability, &real_model).await;
                     if retryable {
                         retry_count += 1;
                         continue;
@@ -1477,7 +1672,7 @@ pub async fn dispatch(
             // 第一道的明文解包与第二道的 placeholder 注入。
             let is_deepseek_like = should_inject_thinking_placeholder(
                 state
-                    .providers
+                    .providers()
                     .get(&provider_id)
                     .map(|p| p.inject_missing_thinking_placeholder),
                 &url,
@@ -1537,15 +1732,16 @@ pub async fn dispatch(
         }
 
         // 出站头组装 (forward → required → auth → content-type, 后插覆盖):
-        // forward_client_headers 开关打开时按内置白名单转发客户端头 (proxy/forward.rs)。
-        let upstream_headers = forward::build_anthropic_passthrough_headers(
+        // 按订阅的 header_policy 转发客户端头, 硬禁止集与优先级见 proxy/forward.rs。
+        let outbound = forward::build_anthropic_passthrough_headers(
             &client_headers,
-            forward_client_headers,
+            &header_policy,
             &forward_headers,
-            &required_headers,
+            &required_tagged,
             &auth_header_name,
             &auth_header_value,
         );
+        let upstream_headers = outbound.to_reqwest();
 
         info!(
             %dispatch_id,
@@ -1557,9 +1753,18 @@ pub async fn dispatch(
             "forwarding to upstream"
         );
 
-        emit_attempt_started(state, sub_id, vm_name);
+        emit_attempt_started(state, sub_id, vm_name.clone(), ctx);
 
-        let upstream_result = upstream::send(
+        let mut upstream_capture = crate::proxy::header_log::UpstreamHeaderCapture {
+            request: crate::proxy::header_log::capture_tagged(
+                &outbound.sent,
+                ctx.log_headers,
+                &[api_key_raw.as_str()],
+            ),
+            response: None,
+            net: None,
+        };
+        let (upstream_result, net) = upstream::send_timed(
             &state.http_client,
             &url,
             serialized_body,
@@ -1567,16 +1772,23 @@ pub async fn dispatch(
             is_streaming,
         )
         .await;
+        upstream_capture.net = Some(net);
+        if let Ok(r) = &upstream_result {
+            upstream_capture.response = crate::proxy::header_log::serialize(r.headers(), ctx.log_headers);
+        }
+        // 本 attempt 的 ctx 带上采集到的上游两组头, 之后所有日志行 (含流式 sse) 都从它取。
+        let attempt_ctx = ctx.with_upstream_headers(upstream_capture, &source_hints, &client_headers, start);
+        let ctx = &attempt_ctx;
 
+        let total_ms = start.elapsed().as_millis() as u64;
         match upstream_result {
             Ok(upstream::UpstreamResponse::NonStreaming {
                 status,
                 headers: resp_headers,
                 body: resp_body,
                 body_text,
-                retry_after,
             }) => {
-                emit_attempt_finished(state, sub_id, vm_name, status.is_success());
+                emit_attempt_finished(state, sub_id, vm_name.clone(), status.is_success());
                 // 调试模式: dump 上游真实响应体. 优先 body_text(原始字节, 错误路径有),
                 // 其次 resp_body 序列化(成功路径 JSON Value).
                 if debug_mode {
@@ -1591,7 +1803,7 @@ pub async fn dispatch(
                     ));
                 }
                 let should_retry = classify_response(status.as_u16(), None);
-                // 状态机事件 (透传 API Key 家族)
+                // 状态机事件
                 let event = match should_retry {
                     ShouldRetry::Yes(_) => state_machine::Event::HttpStatus(status.as_u16()),
                     ShouldRetry::No => {
@@ -1602,14 +1814,12 @@ pub async fn dispatch(
                         }
                     }
                 };
-                // 冷却逻辑优先用上游 Retry-After, 没给走默认硬编码.
-                let _ = state_machine::apply_with_hint(
+                let _ = state_machine::apply(
                     &state.db,
                     &state.app_handle,
                     &state.event_log_tx,
                     rt.clone(),
                     event,
-                    retry_after,
                 )
                 .await;
 
@@ -1651,7 +1861,7 @@ pub async fn dispatch(
                 let entry = RequestLogEntry {
                     id: attempt_id,
                     timestamp_ms: chrono::Utc::now().timestamp_millis(),
-                    virtual_model_name: vm_name,
+                    virtual_model_name: vm_name.clone(),
                     subscription_id: sub_id,
                     provider_id: provider_id.clone(),
                     endpoint_id: endpoint_id.clone(),
@@ -1661,7 +1871,8 @@ pub async fn dispatch(
                     status: req_status,
                     http_status: Some(status.as_u16()),
                     ttft_ms: None,
-                    total_latency_ms: Some(start.elapsed().as_millis() as u64),
+                    first_content_ms: None,
+                    total_latency_ms: Some(total_ms),
                     upstream_input_tokens: extract_usage(&final_body, "input_tokens"),
                     upstream_output_tokens: extract_usage(&final_body, "output_tokens"),
                     upstream_cache_creation: extract_usage(&final_body, "cache_creation_input_tokens"),
@@ -1669,6 +1880,8 @@ pub async fn dispatch(
                     retry_count,
                     error_message: error_message.clone(),
                     upstream_response_body: upstream_body_log,
+                    monitor_session: ctx.monitor_session(),
+                    trace_id: ctx.trace_id.clone(),
                     client_tool: ctx.info.tool,
                     client_user_agent: ctx.info.user_agent.clone(),
                     client_version: ctx.info.version.clone(),
@@ -1680,61 +1893,78 @@ pub async fn dispatch(
                     effort_source: effort_log.source,
                     upstream_effort: None,
                     tool_calls,
+                    headers: ctx.header_log(),
+                    net: ctx.net_log(),
+                        plugins_applied: ctx.plugins_applied.clone(),
                 };
                 let _ = state.request_log_tx.try_send(entry);
 
-                if !status.is_success() {
-                    demote_failed_subject(state, &vm_name, sub_id, chain_mode, chain_capability, &real_model).await;
+                if !is_success {
+                    demote_failed_subject(state, &vm_name, sub_id, chain_capability, &real_model).await;
                 }
-                if !status.is_success() {
-                    if chain_mode {
-                        retry_count += 1;
-                        continue;
+                if let ShouldRetry::Yes(_) = should_retry {
+                    if response_headers::UpstreamError::is_replayable(status) {
+                        last_upstream_error = Some(response_headers::UpstreamError {
+                            status,
+                            headers: resp_headers.clone(),
+                            body: Bytes::from(body_text.clone().unwrap_or_default()),
+                        });
                     }
-                    if let ShouldRetry::Yes(_) = should_retry {
-                        retry_count += 1;
-                        continue;
-                    }
+                    retry_count += 1;
+                    continue;
                 }
 
+                if !is_success {
+                    // 错误体原样字节回传, 不走 JSON 重序列化 (非 JSON 错误体会被
+                    // upstream::send 包成 {"raw": ..}, 原文会丢)。
+                    return Ok(response_headers::UpstreamError {
+                        status,
+                        headers: resp_headers,
+                        body: Bytes::from(body_text.unwrap_or_default()),
+                    }
+                    .into_response());
+                }
                 return Ok(build_non_streaming_response(status, resp_headers, final_body));
             }
             Ok(upstream::UpstreamResponse::Streaming {
                 status,
                 headers: resp_headers,
                 stream,
-                retry_after,
             }) => {
                 // 流式：若非 2xx 按非流式错误处理
                 if !status.is_success() {
-                    emit_attempt_finished(state, sub_id, vm_name, false);
-                    demote_failed_subject(state, &vm_name, sub_id, chain_mode, chain_capability, &real_model).await;
+                    emit_attempt_finished(state, sub_id, vm_name.clone(), false);
                     let event = state_machine::Event::HttpStatus(status.as_u16());
-                    let _ = state_machine::apply_with_hint(
+                    let _ = state_machine::apply(
                         &state.db,
                         &state.app_handle,
                         &state.event_log_tx,
                         rt.clone(),
                         event,
-                        retry_after,
                     )
                     .await;
-                    if chain_mode {
-                        retry_count += 1;
-                        continue;
-                    }
+                    demote_failed_subject(state, &vm_name, sub_id, chain_capability, &real_model).await;
                     if matches!(
                         classify_response(status.as_u16(), None),
                         ShouldRetry::Yes(_)
                     ) {
                         retry_count += 1;
                         continue;
+                    } else {
+                        // upstream::send 只把 2xx 包成 Streaming, 这里理论上走不到;
+                        // 兜底仍按透传语义回上游状态码与响应头。
+                        return Ok(response_headers::UpstreamError {
+                            status,
+                            headers: resp_headers,
+                            body: Bytes::new(),
+                        }
+                        .into_response());
                     }
-                    return Ok(build_error_status(status));
                 }
 
                 // 智谱等上游用 200 + `event: error` 表达限流; 不 peek 会被透传成假成功.
                 let peek = sse::peek_first_event(stream).await;
+                let total_ms = start.elapsed().as_millis() as u64;
                 match peek {
                     sse::PeekResult::UpstreamError {
                         code,
@@ -1744,8 +1974,7 @@ pub async fn dispatch(
                         // 仅对智谱按已知 1308 / 5h 文案判长冷却; 其他 provider 一律视为短期速率限制.
                         let is_quota_exhausted = provider_id == "zhipu"
                             && sse::classify_zhipu_sse_error(code.as_deref(), message.as_deref());
-                        emit_attempt_finished(state, sub_id, vm_name, false);
-                        demote_failed_subject(state, &vm_name, sub_id, chain_mode, chain_capability, &real_model).await;
+                        emit_attempt_finished(state, sub_id, vm_name.clone(), false);
                         let _ = state_machine::apply(
                             &state.db,
                             &state.app_handle,
@@ -1754,6 +1983,7 @@ pub async fn dispatch(
                             state_machine::Event::UpstreamSseError { is_quota_exhausted },
                         )
                         .await;
+                        demote_failed_subject(state, &vm_name, sub_id, chain_capability, &real_model).await;
 
                         let err_summary = format!(
                             "{}: {}",
@@ -1772,7 +2002,7 @@ pub async fn dispatch(
                         let entry = RequestLogEntry {
                             id: attempt_id,
                             timestamp_ms: chrono::Utc::now().timestamp_millis(),
-                            virtual_model_name: vm_name,
+                            virtual_model_name: vm_name.clone(),
                             subscription_id: sub_id,
                             provider_id: provider_id.clone(),
                             endpoint_id: endpoint_id.clone(),
@@ -1783,7 +2013,8 @@ pub async fn dispatch(
                             // HTTP 仍然是 200, 但语义层是错误; error_message 区分
                             http_status: Some(200),
                             ttft_ms: None,
-                            total_latency_ms: Some(start.elapsed().as_millis() as u64),
+                            first_content_ms: None,
+                            total_latency_ms: Some(total_ms),
                             upstream_input_tokens: None,
                             upstream_output_tokens: None,
                             upstream_cache_creation: None,
@@ -1794,6 +2025,8 @@ pub async fn dispatch(
                                 &String::from_utf8_lossy(&raw_bytes),
                                 ERROR_BODY_LIMIT,
                             )),
+                            monitor_session: ctx.monitor_session(),
+                            trace_id: ctx.trace_id.clone(),
                             client_tool: ctx.info.tool,
                             client_user_agent: ctx.info.user_agent.clone(),
                             client_version: ctx.info.version.clone(),
@@ -1805,18 +2038,17 @@ pub async fn dispatch(
                             effort_source: effort_log.source,
                             upstream_effort: None,
                             tool_calls: ToolLogFields::request_only(&ctx.tools),
+                            headers: ctx.header_log(),
+                            net: ctx.net_log(),
+                        plugins_applied: ctx.plugins_applied.clone(),
                         };
                         let _ = state.request_log_tx.try_send(entry);
 
                         retry_count += 1;
-                        if chain_mode {
-                            continue;
-                        }
                         continue;
                     }
                     sse::PeekResult::Network(e) => {
-                        emit_attempt_finished(state, sub_id, vm_name, false);
-                        demote_failed_subject(state, &vm_name, sub_id, chain_mode, chain_capability, &real_model).await;
+                        emit_attempt_finished(state, sub_id, vm_name.clone(), false);
                         warn!(?e, "upstream stream error during lookahead");
                         let _ = state_machine::apply(
                             &state.db,
@@ -1830,7 +2062,7 @@ pub async fn dispatch(
                         let entry = RequestLogEntry {
                             id: attempt_id,
                             timestamp_ms: chrono::Utc::now().timestamp_millis(),
-                            virtual_model_name: vm_name,
+                            virtual_model_name: vm_name.clone(),
                             subscription_id: sub_id,
                             provider_id: provider_id.clone(),
                             endpoint_id: endpoint_id.clone(),
@@ -1840,7 +2072,8 @@ pub async fn dispatch(
                             status: RequestStatus::Error,
                             http_status: Some(200),
                             ttft_ms: None,
-                            total_latency_ms: Some(start.elapsed().as_millis() as u64),
+                            first_content_ms: None,
+                            total_latency_ms: Some(total_ms),
                             upstream_input_tokens: None,
                             upstream_output_tokens: None,
                             upstream_cache_creation: None,
@@ -1848,6 +2081,8 @@ pub async fn dispatch(
                             retry_count,
                             error_message: Some(err_msg.clone()),
                             upstream_response_body: None,
+                            monitor_session: ctx.monitor_session(),
+                            trace_id: ctx.trace_id.clone(),
                             client_tool: ctx.info.tool,
                             client_user_agent: ctx.info.user_agent.clone(),
                             client_version: ctx.info.version.clone(),
@@ -1859,18 +2094,18 @@ pub async fn dispatch(
                             effort_source: effort_log.source,
                             upstream_effort: None,
                             tool_calls: ToolLogFields::request_only(&ctx.tools),
+                            headers: ctx.header_log(),
+                            net: ctx.net_log(),
+                        plugins_applied: ctx.plugins_applied.clone(),
                         };
                         let _ = state.request_log_tx.try_send(entry);
                         retry_count += 1;
-                        if chain_mode {
-                            continue;
-                        }
                         continue;
                     }
                     sse::PeekResult::Malformed(bytes) => {
                         // 罕见: 上游返了 SSE Content-Type 但流首格式不对 / 提前结束.
                         // 保守: 标 NetworkError + retry 切下家, body_dump 留证.
-                        emit_attempt_finished(state, sub_id, vm_name, false);
+                        emit_attempt_finished(state, sub_id, vm_name.clone(), false);
                         warn!(
                             "stream first event malformed (len={}), retrying",
                             bytes.len()
@@ -1890,18 +2125,14 @@ pub async fn dispatch(
                                 bytes.to_vec(),
                             ));
                         }
-                        demote_failed_subject(state, &vm_name, sub_id, chain_mode, chain_capability, &real_model).await;
                         retry_count += 1;
-                        if chain_mode {
-                            continue;
-                        }
                         continue;
                     }
                     sse::PeekResult::Ok {
                         stream,
                         first_byte_at,
                     } => {
-                        emit_attempt_finished(state, sub_id, vm_name, true);
+                        emit_attempt_finished(state, sub_id, vm_name.clone(), true);
                         let _ = state_machine::apply(
                             &state.db,
                             &state.app_handle,
@@ -1930,7 +2161,7 @@ pub async fn dispatch(
                         let response = sse::stream_response(
                             resp_headers,
                             stream,
-                            vm_name,
+                            vm_name.clone(),
                             attempt_id,
                             sub_id,
                             provider_id,
@@ -1955,7 +2186,7 @@ pub async fn dispatch(
                 }
             }
             Err(upstream::UpstreamError::Reqwest(e)) => {
-                emit_attempt_finished(state, sub_id, vm_name, false);
+                emit_attempt_finished(state, sub_id, vm_name.clone(), false);
                 warn!(?e, "upstream network error");
                 let _ = state_machine::apply(
                     &state.db,
@@ -1967,10 +2198,11 @@ pub async fn dispatch(
                 .await;
 
                 let err_msg = format!("网络错误: {}", upstream::describe_error(&e));
+                demote_failed_subject(state, &vm_name, sub_id, chain_capability, &real_model).await;
                 let entry = RequestLogEntry {
                     id: attempt_id,
                     timestamp_ms: chrono::Utc::now().timestamp_millis(),
-                    virtual_model_name: vm_name,
+                    virtual_model_name: vm_name.clone(),
                     subscription_id: sub_id,
                     provider_id: provider_id.clone(),
                     endpoint_id: endpoint_id.clone(),
@@ -1980,7 +2212,8 @@ pub async fn dispatch(
                     status: RequestStatus::Error,
                     http_status: None,
                     ttft_ms: None,
-                    total_latency_ms: Some(start.elapsed().as_millis() as u64),
+                    first_content_ms: None,
+                    total_latency_ms: Some(total_ms),
                     upstream_input_tokens: None,
                     upstream_output_tokens: None,
                     upstream_cache_creation: None,
@@ -1988,6 +2221,8 @@ pub async fn dispatch(
                     retry_count,
                     error_message: Some(err_msg.clone()),
                     upstream_response_body: None,
+                    monitor_session: ctx.monitor_session(),
+                    trace_id: ctx.trace_id.clone(),
                     client_tool: ctx.info.tool,
                     client_user_agent: ctx.info.user_agent.clone(),
                     client_version: ctx.info.version.clone(),
@@ -1999,28 +2234,32 @@ pub async fn dispatch(
                     effort_source: effort_log.source,
                     upstream_effort: None,
                     tool_calls: ToolLogFields::request_only(&ctx.tools),
+                    headers: ctx.header_log(),
+                    net: ctx.net_log(),
+                        plugins_applied: ctx.plugins_applied.clone(),
                 };
                 let _ = state.request_log_tx.try_send(entry);
 
-                demote_failed_subject(state, &vm_name, sub_id, chain_mode, chain_capability, &real_model).await;
                 retry_count += 1;
-                if chain_mode {
-                    continue;
-                }
                 continue;
             }
         }
-        } // dispatch_loop 闭合
-        // chain_mode 链耗尽或非 chain_mode slot_attempted 后, 内层 loop break → 继续试下一个订阅
-        continue 'sub_loop;
     }
 
-    // 所有候选都失败
+    // 所有候选都失败: 最后一次尝试是透传路径上游 4xx → 原样回给客户端。
+    if let Some(e) = last_upstream_error {
+        return Ok(e.into_response());
+    }
     let subs_map = state.subscriptions.read().await;
     let mut summary = Vec::new();
-    for sub_id in &vm_config.subscription_ids {
+    let mut cooldowns_ms: Vec<i64> = Vec::new();
+    let now = Utc::now();
+    for sub_id in &vm_config.unique_subscription_ids() {
         if let Some(rt) = subs_map.get(sub_id) {
             let g = rt.read().await;
+            if let Some(until) = g.cooldown_until {
+                cooldowns_ms.push((until - now).num_milliseconds());
+            }
             // fallback 下因未配置兜底槽被跳过的翻译类订阅: 状态显示 Available 却没被使用,
             // 不注明的话用户无从排查「明明可用为什么 503」。
             if skipped_wrong_protocol.contains(&g.row.display_name) {
@@ -2030,27 +2269,22 @@ pub async fn dispatch(
                     "- {}: 未配置兜底模型, fallback 下已跳过",
                     g.row.display_name
                 ));
-            } else if skipped_input_mismatch.contains(&g.row.display_name) {
-                let wants: Vec<&str> = {
-                    let mut v = Vec::new();
-                    if body_has_image { v.push("图片"); }
-                    if body_has_audio { v.push("音频"); }
-                    if v.is_empty() { v.push("未知模态"); }
-                    v
-                };
-                summary.push(format!(
-                    "- {}: 请求包含 {} 模态, 所选模型未声明支持, 已跳过",
-                    g.row.display_name,
-                    wants.join("/")
-                ));
             } else if skipped_no_pool_model.contains(&g.row.display_name) {
                 summary.push(format!(
-                    "- {}: 未配置 {} 能力的模型, 已跳过",
-                    g.row.display_name,
-                    vm_name.capability().map(|c| c.label()).unwrap_or("未知")
+                    "- {}: 该能力池未配置任何启用的模型",
+                    g.row.display_name
                 ));
+            } else if skipped_input_mismatch.contains(&g.row.display_name) {
+                summary.push(format!(
+                    "- {}: 模型声明的输入模态与本次请求不兼容",
+                    g.row.display_name
+                ));
+            } else if skipped_no_slot_model.contains(&g.row.display_name) {
+                summary.push(format!("- {}: {}", g.row.display_name, NO_SLOT_MODEL_NOW));
             } else {
-                summary.push(format!("- {}: {:?}", g.row.display_name, g.state));
+                // 被调度过滤掉、没被尝试的订阅 (限额 / 此时段无模型) 也要说清原因, 不能只显示状态名。
+                let reason = unavailable_reason(&g, vm_name.clone(), now, clock);
+                summary.push(format!("- {}: {}", g.row.display_name, reason));
             }
         }
     }
@@ -2066,7 +2300,14 @@ pub async fn dispatch(
         })),
     );
 
-    Ok(overloaded::response_with_summary(vm_name, &summary))
+    state.notify.emit(crate::notify::NotifyEvent::RequestsAllFailed {
+        virtual_model: vm_name.as_str().to_string(),
+        count: 1,
+    });
+
+    let mut resp = overloaded::response_with_summary(vm_name.clone(), &summary);
+    response_headers::set_retry_after(resp.headers_mut(), response_headers::retry_after_secs(cooldowns_ms));
+    Ok(resp)
 }
 
 fn rewrite_response_model(mut body: Value, virtual_name: &str) -> Value {
@@ -2101,37 +2342,22 @@ fn build_non_streaming_response(
     let mut response = Response::new(axum::body::Body::from(body_bytes));
     *response.status_mut() = status;
     let hdrs = response.headers_mut();
-    if let Some(ct) = upstream_headers.get(reqwest::header::CONTENT_TYPE) {
-        if let Ok(name) = HeaderName::try_from("content-type") {
-            if let Ok(value) = HeaderValue::from_bytes(ct.as_bytes()) {
-                hdrs.insert(name, value);
-            }
-        }
-    } else {
-        hdrs.insert(
-            axum::http::header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-    }
+    response_headers::copy_passthrough_response_headers(&upstream_headers, hdrs);
+    // body 已重新序列化成 JSON, content-type 固定为 JSON (上游可能没带或带了别的)。
+    hdrs.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
     response
 }
 
-fn build_error_status(status: reqwest::StatusCode) -> Response {
-    let axum_status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    (
-        axum_status,
-        Json(error_body(
-            "upstream_error",
-            &format!("upstream returned {}", status.as_u16()),
-        )),
-    )
-        .into_response()
-}
 
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::subscription::model::SlotEfforts;
+    use crate::subscription::schedule::{EnableWindow, ScheduleRule};
 
     fn efforts_all_max() -> SlotEfforts {
         SlotEfforts {
@@ -2142,46 +2368,44 @@ mod tests {
         }
     }
 
+    fn row_with_efforts(se: SlotEfforts) -> SubscriptionRow {
+        let mut row = SubscriptionRow::test_fixture("p", "e");
+        row.slot_efforts = se;
+        row
+    }
+
     #[test]
     fn slot_forced_effort_reads_matching_slot() {
-        let se = SlotEfforts {
+        let row = row_with_efforts(SlotEfforts {
             opus: Some("max".into()),
             ..Default::default()
-        };
+        });
         assert_eq!(
-            slot_forced_effort(&se, VirtualModelName::Opus),
+            slot_forced_effort(&row, VirtualModelName::Opus, noon()),
             Some("max".to_string())
         );
         // 只设了 opus, sonnet 槽仍是 auto
-        assert_eq!(slot_forced_effort(&se, VirtualModelName::Sonnet), None);
+        assert_eq!(slot_forced_effort(&row, VirtualModelName::Sonnet, noon()), None);
     }
 
-    /// fallback 透传原始 model、不走 slot 映射, 所以即便订阅四个槽位都设了档位,
-    /// fallback 请求的 effort 也必须完全不被干预。
     #[test]
-    fn slot_forced_effort_is_none_for_fallback() {
-        assert_eq!(
-            slot_forced_effort(&efforts_all_max(), VirtualModelName::Fallback),
-            None
-        );
+    fn slot_forced_effort_is_none_for_fallback_and_jev() {
+        let row = row_with_efforts(efforts_all_max());
+        assert_eq!(slot_forced_effort(&row, VirtualModelName::Fallback, noon()), None);
+        assert_eq!(slot_forced_effort(&row, VirtualModelName::Jev, noon()), None);
     }
 
     #[test]
     fn slot_forced_effort_covers_all_four_slots() {
-        let se = efforts_all_max();
+        let row = row_with_efforts(efforts_all_max());
         for vm in [
             VirtualModelName::Fable,
             VirtualModelName::Opus,
             VirtualModelName::Sonnet,
             VirtualModelName::Haiku,
         ] {
-            assert_eq!(slot_forced_effort(&se, vm), Some("max".to_string()));
+            assert_eq!(slot_forced_effort(&row, vm, noon()), Some("max".to_string()));
         }
-    }
-
-    #[test]
-    fn slot_forced_effort_is_none_for_jev() {
-        assert_eq!(slot_forced_effort(&efforts_all_max(), VirtualModelName::Jev), None);
     }
 
     #[test]
@@ -2192,107 +2416,138 @@ mod tests {
         assert!(jev_only_via_systemone(VirtualModelName::Fallback).is_none());
     }
 
-    // ---- routing_mode_gate 测试 ----
+    // ---------- slot time schedule ----------
 
+    /// 命中的时段规则自带思考强度时优先; 规则不带 (跟随槽位) 或默认模型生效时用槽位级的值。
     #[test]
-    fn slots_mode_allows_slot_names() {
-        let mode = "slots";
-        assert!(routing_mode_gate(VirtualModelName::Opus, mode).is_none());
-        assert!(routing_mode_gate(VirtualModelName::Sonnet, mode).is_none());
-        assert!(routing_mode_gate(VirtualModelName::Haiku, mode).is_none());
-        assert!(routing_mode_gate(VirtualModelName::Fable, mode).is_none());
-        assert!(routing_mode_gate(VirtualModelName::Fallback, mode).is_none());
+    fn slot_forced_effort_prefers_winning_rule_effort() {
+        let mut row = night_only_opus_row();
+        row.slot_efforts.opus = Some("low".into());
+        row.slot_schedules.opus[0].effort = Some("max".into());
+        assert_eq!(slot_forced_effort(&row, VirtualModelName::Opus, evening()), Some("max".to_string()));
+
+        row.slot_schedules.opus[0].effort = None;
+        assert_eq!(slot_forced_effort(&row, VirtualModelName::Opus, evening()), Some("low".to_string()));
+
+        // 白天规则不命中: 默认模型生效 (若有), 用槽位级
+        row.model_slots.opus = "day".into();
+        row.slot_schedules.opus[0].effort = Some("max".into());
+        assert_eq!(slot_forced_effort(&row, VirtualModelName::Opus, noon()), Some("low".to_string()));
+    }
+
+    fn noon() -> WallClock {
+        WallClock { weekday: 3, minute: 12 * 60 }
+    }
+
+    fn evening() -> WallClock {
+        WallClock { weekday: 3, minute: 20 * 60 }
+    }
+
+    /// Opus default blank + an every-day 18:00-08:00 rule resolving to "night".
+    fn night_only_opus_row() -> SubscriptionRow {
+        let mut row = SubscriptionRow::test_fixture("p", "e");
+        row.model_slots.opus = String::new();
+        row.slot_schedules.opus = vec![ScheduleRule {
+            days: vec![1, 2, 3, 4, 5, 6, 7],
+            start: "18:00".into(),
+            end: "08:00".into(),
+            model: "night".into(),
+            effort: None,
+        }];
+        row
     }
 
     #[test]
-    fn pool_names_always_pass_gate() {
-        // 模型池是独立体系: slots / pool / 脏值模式下池名都放行 (2026-10-23 修订)
-        for mode in ["slots", "pool", "not_a_valid_value"] {
-            assert!(routing_mode_gate(VirtualModelName::Vision, mode).is_none());
-            assert!(routing_mode_gate(VirtualModelName::Llm, mode).is_none());
-            assert!(routing_mode_gate(VirtualModelName::Multimodal, mode).is_none());
-            assert!(routing_mode_gate(VirtualModelName::Speech, mode).is_none());
-            assert!(routing_mode_gate(VirtualModelName::Embedding, mode).is_none());
-        }
-    }
-
-    #[test]
-    fn pool_mode_allows_pool_names() {
-        let mode = "pool";
-        assert!(routing_mode_gate(VirtualModelName::Vision, mode).is_none());
-        assert!(routing_mode_gate(VirtualModelName::Llm, mode).is_none());
-        assert!(routing_mode_gate(VirtualModelName::Multimodal, mode).is_none());
-        assert!(routing_mode_gate(VirtualModelName::Speech, mode).is_none());
-        assert!(routing_mode_gate(VirtualModelName::Embedding, mode).is_none());
-    }
-
-    #[test]
-    fn pool_mode_rejects_slot_names() {
-        let mode = "pool";
-        let blocked = [
-            VirtualModelName::Opus,
-            VirtualModelName::Sonnet,
-            VirtualModelName::Haiku,
-            VirtualModelName::Fable,
-            VirtualModelName::Fallback,
-        ];
-        for name in blocked {
-            let resp = routing_mode_gate(name, mode).expect(&format!("{name:?} 应被 pool 模式拦截"));
-            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        }
-    }
-
-    #[test]
-    fn jev_always_passes_gate() {
-        // slots 模式
-        assert!(routing_mode_gate(VirtualModelName::Jev, "slots").is_none());
-        // pool 模式
-        assert!(routing_mode_gate(VirtualModelName::Jev, "pool").is_none());
-        // 脏值
-        assert!(routing_mode_gate(VirtualModelName::Jev, "junk").is_none());
-    }
-
-    #[test]
-    fn garbage_routing_mode_falls_back_to_slots() {
-        // 脏值按 slots 处理: 四槽名放行; 池名独立放行 (不受模式影响)
-        let mode = "not_a_valid_value";
-        assert!(routing_mode_gate(VirtualModelName::Opus, mode).is_none());
-        assert!(routing_mode_gate(VirtualModelName::Llm, mode).is_none());
-    }
-
-    // ---- dispatch 错误 → 状态机事件 ----
-
-    #[test]
-    fn upstream_error_maps_to_http_status_event() {
-        let err = OAuthDispatchError::Upstream {
-            status: Some(429),
-            message: "rate limited".into(),
-        };
-        let (event, retryable) = dispatch_err_to_event(&err);
-        assert!(
-            matches!(event, state_machine::Event::HttpStatus(429)),
-            "上游 429 必须映射为 HttpStatus(429): {event:?}"
+    fn unavailable_reason_names_missing_slot_model() {
+        let rt = SubscriptionRuntime::from_row(night_only_opus_row());
+        assert_eq!(
+            unavailable_reason(&rt, VirtualModelName::Opus, Utc::now(), noon()),
+            "此时段未配置模型"
         );
-        assert!(retryable, "429 应触发 failover");
-    }
-
-    #[test]
-    fn upstream_error_without_status_defaults_to_502() {
-        let err = OAuthDispatchError::Upstream {
-            status: None,
-            message: "network glitch".into(),
-        };
-        let (event, _) = dispatch_err_to_event(&err);
-        assert!(
-            matches!(event, state_machine::Event::HttpStatus(502)),
-            "无 status 时默认 502: {event:?}"
+        // other slots of the same subscription are fine -> plain state text
+        assert_eq!(
+            unavailable_reason(&rt, VirtualModelName::Sonnet, Utc::now(), noon()),
+            format!("{:?}", rt.state)
+        );
+        // fallback never reports the four-slot reason
+        assert_eq!(
+            unavailable_reason(&rt, VirtualModelName::Fallback, Utc::now(), noon()),
+            format!("{:?}", rt.state)
         );
     }
 
     #[test]
-    fn auth_error_maps_to_401_and_failover() {
-        let (event, retryable) = dispatch_err_to_event(&OAuthDispatchError::Auth("bad token".into()));
-        assert!(matches!(event, state_machine::Event::HttpStatus(401)));
-        assert!(retryable, "所有错误都切换: auth 错误也应 failover 到下一家");
+    fn unavailable_reason_reports_outside_enable_window() {
+        let mut row = SubscriptionRow::test_fixture("p", "e");
+        // 定时开关只对池订阅生效
+        row.routing_group = "pool".into();
+        row.enable_windows = vec![EnableWindow {
+            days: vec![1, 2, 3, 4, 5, 6, 7],
+            start: "18:00".into(),
+            end: "08:00".into(),
+        }];
+        let rt = SubscriptionRuntime::from_row(row);
+        // 周三中午在窗口外: 报定时窗口外而不是状态名
+        assert_eq!(
+            unavailable_reason(&rt, VirtualModelName::Sonnet, Utc::now(), noon()),
+            "定时窗口外 (周3 12:00)"
+        );
+        // 晚八点回到窗口内: 回落到状态名
+        assert_eq!(
+            unavailable_reason(&rt, VirtualModelName::Sonnet, Utc::now(), evening()),
+            format!("{:?}", rt.state)
+        );
+    }
+
+    #[test]
+    fn unavailable_reason_prefers_quota_over_missing_slot_model() {
+        use crate::subscription::quota::TokenQuotas;
+        let mut row = night_only_opus_row();
+        row.token_quotas = TokenQuotas { total: Some(100), ..Default::default() };
+        let mut rt = SubscriptionRuntime::from_row(row);
+        let now = Utc::now();
+        rt.quota_usage.add(now, 100, 0, 0, 0);
+        assert_eq!(
+            unavailable_reason(&rt, VirtualModelName::Opus, now, noon()),
+            "已达 累计 token 限额"
+        );
+    }
+
+    #[test]
+    fn unavailable_reason_disabled_subscription_reports_state_not_slot() {
+        let mut row = night_only_opus_row();
+        row.enabled = false;
+        let mut rt = SubscriptionRuntime::from_row(row);
+        rt.state = crate::subscription::model::SubscriptionState::Disabled;
+        assert_eq!(
+            unavailable_reason(&rt, VirtualModelName::Opus, Utc::now(), noon()),
+            "Disabled"
+        );
+    }
+
+    #[test]
+    fn candidate_model_follows_schedule_for_four_slots() {
+        let row = night_only_opus_row();
+        assert_eq!(
+            candidate_model_or_skip(&row, VirtualModelName::Opus, evening()),
+            Ok(Some("night".to_string()))
+        );
+        assert_eq!(
+            candidate_model_or_skip(&row, VirtualModelName::Opus, noon()),
+            Err("此时段未配置模型")
+        );
+        // slot without rules keeps its default
+        assert_eq!(
+            candidate_model_or_skip(&row, VirtualModelName::Haiku, noon()),
+            Ok(Some("c".to_string()))
+        );
+    }
+
+    #[test]
+    fn candidate_model_leaves_fallback_and_jev_to_existing_logic() {
+        let mut row = night_only_opus_row();
+        row.model_slots.sonnet = String::new();
+        assert_eq!(candidate_model_or_skip(&row, VirtualModelName::Fallback, noon()), Ok(None));
+        assert_eq!(candidate_model_or_skip(&row, VirtualModelName::Jev, noon()), Ok(None));
     }
 }

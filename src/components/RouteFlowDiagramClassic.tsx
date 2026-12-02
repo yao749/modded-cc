@@ -152,12 +152,11 @@ export function RouteFlowDiagramClassic() {
   const activity = useClientActivity();
   const summary = summarizeActivity(activity.data);
 
-  // 魔改: 能力池订阅的来源在 model_pool 表, pool 模式下四槽 vm 为空, 收集池订阅来补足路由图.
+  // 魔改: 能力池订阅的来源在 model_pool 表. 始终加载, 不管 routing_mode.
   const poolMode = (settings.data?.routing_mode ?? "slots") === "pool";
   const pools = useQuery({
     queryKey: ["model-pools"] as const,
     queryFn: () => api.listModelPools(),
-    enabled: poolMode,
   });
 
   const subsMap = useMemo(() => {
@@ -368,6 +367,8 @@ function collectUpstreams(
     for (const sid of vm.subscription_ids) addSub(sid);
   }
   for (const sid of poolSubIds) addSub(sid);
+  // 兜底: 把 subsMap 里所有实际存在的订阅都加进去 (pool 模式下四槽 VM 的 subscription_ids 为空)
+  for (const sid of subsMap.keys()) addSub(sid);
 
   return Array.from(byProvider.entries()).map(([groupKey, list]) => {
     const info = providers?.find((p) => p.id === list[0].provider_id);

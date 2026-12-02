@@ -146,12 +146,27 @@ fn window_matches(days: &[u8], start: &str, end: &str, at: WallClock) -> bool {
 
 /// Whether a (well-formed) rule covers `at`. Malformed rules never match.
 fn rule_matches(rule: &ScheduleRule, at: WallClock) -> bool {
-    window_matches(&rule.days, &rule.start, &rule.end, at)
+    let (Some(s), Some(e)) = (parse_hhmm(&rule.start), parse_hhmm(&rule.end)) else {
+        return false;
+    };
+    if s >= MINUTES_PER_DAY || s == e {
+        return false;
+    }
+    let today = rule.days.contains(&at.weekday);
+    if s < e {
+        today && s <= at.minute && at.minute < e
+    } else {
+        (today && at.minute >= s)
+            || (rule.days.contains(&prev_weekday(at.weekday)) && at.minute < e)
+    }
 }
 
 /// 定时开关: `windows` 为空 = 没有定时限制 (恒启用); 否则只有命中任一窗口才算启用。
 pub fn within_enable_windows(windows: &[EnableWindow], at: WallClock) -> bool {
-    windows.is_empty() || windows.iter().any(|w| window_matches(&w.days, &w.start, &w.end, at))
+    windows.is_empty()
+        || windows
+            .iter()
+            .any(|w| window_matches(&w.days, &w.start, &w.end, at))
 }
 
 /// Model to use right now: first matching rule wins (list order), else the slot default.

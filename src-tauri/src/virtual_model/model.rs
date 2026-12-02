@@ -1,42 +1,25 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub enum VirtualModelName {
-    /// 最强模型 (Claude Fable 5), 对应 ANTHROPIC_DEFAULT_FABLE_MODEL, 用于最难/最长任务。
-    #[serde(rename = "model-fable")]
     Fable,
-    #[serde(rename = "model-opus")]
     Opus,
-    #[serde(rename = "model-sonnet")]
     Sonnet,
-    #[serde(rename = "model-haiku")]
     Haiku,
-    /// 兜底：请求的 model 不是前三个虚拟名时走这里，透传原始 model 给订阅。
-    #[serde(rename = "model-fallback")]
     Fallback,
-    /// Jev 决策模型 (System One 协议): 只服务 `POST /v1/systemone`, 只绑端点协议为 systemone 的订阅。
-    /// 与另外五个互相隔离 (见 [`VirtualModelName::accepts`])。
-    #[serde(rename = "model-jev")]
     Jev,
-
-    // ---- 以下 5 个为能力分类虚拟模型, 走模型池路由 (与四槽共存互不干扰) ----
-
     /// 媒体生成池 (文生图 / 文生视频)
-    #[serde(rename = "model-vision")]
     Vision,
     /// 大语言模型池 (纯文本生成/对话)
-    #[serde(rename = "model-llm")]
     Llm,
     /// 全模态翻译池 (MT-uni: 文本/文档/图片/音频 → 译文, 保留原排版; 兼图片理解)
-    #[serde(rename = "model-multimodal")]
     Multimodal,
     /// 语音模型池 (TTS/ASR)
-    #[serde(rename = "model-speech")]
     Speech,
     /// 向量嵌入模型池
-    #[serde(rename = "model-embedding")]
     Embedding,
+    Custom(std::sync::Arc<str>),
 }
 
 /// 能力分类: 模型池中各条记录所属的能力标签.
@@ -76,8 +59,23 @@ impl CapabilityCategory {
     }
 }
 
+impl Serialize for VirtualModelName {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for VirtualModelName {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Self::all().into_iter().find(|built_in| built_in.as_str() == name)
+            .or_else(|| Self::custom(&name))
+            .ok_or_else(|| serde::de::Error::custom("invalid virtual model name"))
+    }
+}
+
 impl VirtualModelName {
-    pub fn as_str(&self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             VirtualModelName::Fable => "model-fable",
             VirtualModelName::Opus => "model-opus",
@@ -90,16 +88,35 @@ impl VirtualModelName {
             VirtualModelName::Multimodal => "model-multimodal",
             VirtualModelName::Speech => "model-speech",
             VirtualModelName::Embedding => "model-embedding",
+            VirtualModelName::Custom(name) => name,
         }
+    }
+
+    pub fn custom(name: &str) -> Option<Self> {
+        let suffix = name.strip_prefix("model-")?;
+        if name.len() > 64 || Self::all().iter().any(|built_in| built_in.as_str() == name)
+            || !suffix.split('-').all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()))
+        {
+            return None;
+        }
+        Some(Self::Custom(name.into()))
+    }
+
+    pub fn without_prefix(name: &str) -> &str {
+        let name = name.strip_prefix("anthropic/").unwrap_or(name);
+        name.strip_prefix("openai/").unwrap_or(name)
+    }
+
+    pub fn is_custom(&self) -> bool {
+        matches!(self, Self::Custom(_))
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         // LiteLLM-style 厂商前缀 (issue #5): anthropic/ 用于 Anthropic 兼容入口,
         // openai/ 用于 OpenAI Responses 兼容入口 (POST /v1/responses, v2.3+).
-        let s = s.strip_prefix("anthropic/").unwrap_or(s);
-        let s = s.strip_prefix("openai/").unwrap_or(s);
+        let s = Self::without_prefix(s);
 
-        // 虚拟模型名: 精确映射 (含 5 个能力分类新名).
+        // 虚拟模型名: 精确映射.
         match s {
             "model-fable" => return Some(Self::Fable),
             "model-opus" => return Some(Self::Opus),
@@ -149,49 +166,54 @@ impl VirtualModelName {
         }
     }
 
-    /// fallback / jev / 能力分类 都不对应任何四槽 slot。为保持签名这里返回 sonnet,
-    /// 正确的调用路径应该先判断 `is_fallback()` / `is_jev()` / `is_capability_based()`。
-    pub fn slot(self) -> SubscriptionSlot {
+    /// fallback / jev 不对应任何四槽 slot。为保持签名这里返回 sonnet, 正确的调用路径
+    /// 应该先判断 `is_fallback()` / `is_jev()`。
+    pub fn slot(&self) -> SubscriptionSlot {
         match self {
             VirtualModelName::Fable => SubscriptionSlot::Fable,
             VirtualModelName::Opus => SubscriptionSlot::Opus,
-            VirtualModelName::Sonnet | VirtualModelName::Fallback | VirtualModelName::Jev => {
+            VirtualModelName::Sonnet
+            | VirtualModelName::Fallback
+            | VirtualModelName::Jev
+            | VirtualModelName::Vision
+            | VirtualModelName::Llm
+            | VirtualModelName::Multimodal
+            | VirtualModelName::Speech
+            | VirtualModelName::Embedding
+            | VirtualModelName::Custom(_) => {
                 SubscriptionSlot::Sonnet
             }
             VirtualModelName::Haiku => SubscriptionSlot::Haiku,
-            // 能力分类变体不使用四槽路由, slot() 仅为兼容签名保留
-            VirtualModelName::Vision
-            | VirtualModelName::Llm
-            | VirtualModelName::Multimodal
-            | VirtualModelName::Speech
-            | VirtualModelName::Embedding => SubscriptionSlot::Sonnet,
         }
     }
 
-    /// 真正对应四槽路由的 slot, fallback / jev / 能力分类都返回 None。
-    /// 供 upstream 的 schedule 过滤和 model rewriting 使用。
-    pub fn four_slot(self) -> Option<SubscriptionSlot> {
+    /// The subscription slot this virtual model really reads, or `None` for fallback / jev
+    /// (they have no four-slot mapping). Unlike [`Self::slot`], safe for time-schedule filtering
+    /// and model rewriting.
+    pub fn four_slot(&self) -> Option<SubscriptionSlot> {
         match self {
-            VirtualModelName::Fallback | VirtualModelName::Jev => None,
-            VirtualModelName::Vision
+            VirtualModelName::Fallback
+            | VirtualModelName::Jev
+            | VirtualModelName::Vision
             | VirtualModelName::Llm
             | VirtualModelName::Multimodal
             | VirtualModelName::Speech
-            | VirtualModelName::Embedding => None,
+            | VirtualModelName::Embedding
+            | VirtualModelName::Custom(_) => None,
             other => Some(other.slot()),
         }
     }
 
-    pub fn is_fallback(self) -> bool {
+    pub fn is_fallback(&self) -> bool {
         matches!(self, VirtualModelName::Fallback)
     }
 
-    pub fn is_jev(self) -> bool {
+    pub fn is_jev(&self) -> bool {
         matches!(self, VirtualModelName::Jev)
     }
 
     /// 是否走能力分类模型池路由 (与四槽路由分道)。
-    pub fn is_capability_based(self) -> bool {
+    pub fn is_capability_based(&self) -> bool {
         matches!(
             self,
             VirtualModelName::Vision
@@ -204,7 +226,7 @@ impl VirtualModelName {
 
     /// 返回该虚拟名所属的路由范式 (slots / pool / both)。
     /// 用于 pipeline.rs 门禁: 用户设置的 routing_mode 决定哪套范式被放行。
-    pub fn paradigm(self) -> RoutingParadigm {
+    pub fn paradigm(&self) -> RoutingParadigm {
         match self {
             VirtualModelName::Fable
             | VirtualModelName::Opus
@@ -217,11 +239,13 @@ impl VirtualModelName {
             | VirtualModelName::Speech
             | VirtualModelName::Embedding => RoutingParadigm::Pool,
             VirtualModelName::Jev => RoutingParadigm::Both,
+            // 自定义虚拟模型走自己的绑定, 不属于四槽也不属于能力池。
+            VirtualModelName::Custom(_) => RoutingParadigm::Both,
         }
     }
 
     /// 能力分类变体 → 对应的 CapabilityCategory; 非能力分类变体返回 None。
-    pub fn capability(self) -> Option<CapabilityCategory> {
+    pub fn capability(&self) -> Option<CapabilityCategory> {
         match self {
             VirtualModelName::Vision => Some(CapabilityCategory::Vision),
             VirtualModelName::Llm => Some(CapabilityCategory::Llm),
@@ -232,8 +256,9 @@ impl VirtualModelName {
         }
     }
 
-    /// 绑定隔离: model-jev 只收 systemone 订阅, 其余 (含 5 个能力分类新名) 只收对话类 (messages) 订阅。
-    pub fn accepts(self, protocol: crate::provider::model::EndpointProtocol) -> bool {
+    /// 绑定隔离: model-jev 只收 systemone 订阅, 其余五个只收对话类 (messages) 订阅。
+    /// 写入 (绑定命令)、导入、运行时三处都用它判断。
+    pub fn accepts(&self, protocol: crate::provider::model::EndpointProtocol) -> bool {
         use crate::provider::model::EndpointProtocol;
         match protocol {
             EndpointProtocol::Systemone => self.is_jev(),
@@ -243,7 +268,7 @@ impl VirtualModelName {
 
     /// 不能绑定时给出原因 (中文, 直接上屏)。能绑定返回 None。
     pub fn binding_rejection(
-        self,
+        &self,
         protocol: crate::provider::model::EndpointProtocol,
         sub_name: &str,
     ) -> Option<String> {
@@ -257,7 +282,7 @@ impl VirtualModelName {
         })
     }
 
-    /// 全部 11 个变体: 旧 6 个 + 5 个能力分类新名.
+    /// 全部内置变体: 旧 6 个 + 5 个能力分类新名 (不含自定义虚拟模型)。
     pub fn all() -> [VirtualModelName; 11] {
         [
             Self::Fable,
@@ -305,13 +330,120 @@ pub struct VirtualModelConfig {
     pub name: VirtualModelName,
     pub mode: RoutingMode,
     pub subscription_ids: Vec<Uuid>,
+    /// 按位置与 `subscription_ids` 对齐的上游模型 (只有自定义模型有; 内置模型为空 Vec)。
+    /// 自定义模型里同一订阅可以出现多次、各配不同的上游模型 (issue #80), 所以按位置存,
+    /// 不能按订阅 id 存。越界 = 没有覆盖, 读一律走 [`Self::upstream_at`]。
+    pub upstream_models: Vec<Option<String>>,
     /// 轮询模式专用，不持久化（§7.1）
     pub last_used_index: usize,
+}
+
+/// 一条路由目标的身份: 订阅 + 该位置的上游模型覆盖。sticky 钉的就是它而不是位置下标,
+/// 用户调整目标顺序后已钉住的会话仍落在同一个 (订阅, 模型) 上。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteTarget {
+    pub subscription_id: Uuid,
+    pub upstream_model: Option<String>,
+}
+
+impl VirtualModelConfig {
+    /// 第 `index` 个目标的上游模型覆盖。
+    pub fn upstream_at(&self, index: usize) -> Option<&str> {
+        self.upstream_models.get(index).and_then(|m| m.as_deref())
+    }
+
+    /// 第 `index` 个目标的身份。
+    pub fn target_at(&self, index: usize) -> Option<RouteTarget> {
+        let subscription_id = *self.subscription_ids.get(index)?;
+        Some(RouteTarget { subscription_id, upstream_model: self.upstream_at(index).map(str::to_owned) })
+    }
+
+    /// 该订阅第一次出现的位置上的上游模型覆盖。
+    pub fn first_upstream_for(&self, id: &Uuid) -> Option<&str> {
+        let index = self.subscription_ids.iter().position(|x| x == id)?;
+        self.upstream_at(index)
+    }
+
+    /// 解绑一个订阅的全部位置, `upstream_models` 随之保持按位置对齐。
+    pub fn remove_subscription(&mut self, id: &Uuid) {
+        let mut models = std::mem::take(&mut self.upstream_models).into_iter();
+        let mut kept_models = Vec::new();
+        self.subscription_ids.retain(|x| {
+            let model = models.next().flatten();
+            let keep = x != id;
+            if keep {
+                kept_models.push(model);
+            }
+            keep
+        });
+        // 内置模型没有覆盖, 保持空 Vec 而不是一串 None。
+        if kept_models.iter().any(Option::is_some) {
+            self.upstream_models = kept_models;
+        }
+        if self.last_used_index >= self.subscription_ids.len() {
+            self.last_used_index = 0;
+        }
+    }
+
+    /// 去重后的订阅 id (保持首次出现的顺序), 给 503 摘要这类「每个订阅说一次」的地方用。
+    pub fn unique_subscription_ids(&self) -> Vec<Uuid> {
+        let mut seen = std::collections::HashSet::new();
+        self.subscription_ids.iter().copied().filter(|id| seen.insert(*id)).collect()
+    }
+
+    pub fn resolve<'a>(
+        configs: &'a std::collections::HashMap<VirtualModelName, Self>,
+        requested: &str,
+    ) -> Option<&'a Self> {
+        let name = VirtualModelName::parse(requested)
+            .or_else(|| VirtualModelName::custom(VirtualModelName::without_prefix(requested))
+                .filter(|name| configs.contains_key(name)))
+            .unwrap_or(VirtualModelName::Fallback);
+        configs.get(&name)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remove_subscription_keeps_models_aligned() {
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut vm = VirtualModelConfig {
+            name: VirtualModelName::custom("model-mix").unwrap(),
+            mode: RoutingMode::RoundRobin,
+            subscription_ids: vec![a, b, a],
+            upstream_models: vec![Some("x".into()), Some("y".into()), Some("z".into())],
+            last_used_index: 2,
+        };
+        assert_eq!(vm.first_upstream_for(&a), Some("x"));
+        vm.remove_subscription(&a);
+        assert_eq!(vm.subscription_ids, vec![b]);
+        assert_eq!(vm.upstream_at(0), Some("y"));
+        assert_eq!(vm.last_used_index, 0);
+
+        let mut builtin = VirtualModelConfig {
+            name: VirtualModelName::Opus,
+            mode: RoutingMode::Sequential,
+            subscription_ids: vec![a, b],
+            upstream_models: Vec::new(),
+            last_used_index: 0,
+        };
+        builtin.remove_subscription(&a);
+        assert_eq!(builtin.subscription_ids, vec![b]);
+        assert!(builtin.upstream_models.is_empty());
+    }
+
+    #[test]
+    fn four_slot_is_none_for_fallback_and_jev() {
+        assert_eq!(VirtualModelName::Fable.four_slot(), Some(SubscriptionSlot::Fable));
+        assert_eq!(VirtualModelName::Opus.four_slot(), Some(SubscriptionSlot::Opus));
+        assert_eq!(VirtualModelName::Sonnet.four_slot(), Some(SubscriptionSlot::Sonnet));
+        assert_eq!(VirtualModelName::Haiku.four_slot(), Some(SubscriptionSlot::Haiku));
+        assert_eq!(VirtualModelName::Fallback.four_slot(), None);
+        assert_eq!(VirtualModelName::Jev.four_slot(), None);
+    }
 
     #[test]
     fn parse_strips_anthropic_prefix() {

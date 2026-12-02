@@ -318,7 +318,6 @@ function MappingSection() {
                           <ProviderLogo iconId={g.sub?.provider_icon} size={15} iconSize={10} />
                         </span>
                       ))}
-                      <span className="lrc-vm-mode">{t(MODE_LABEL_KEY[vm.mode])}</span>
                     </>
                   )
                 ) : vm.subscription_ids.length === 0 ? (

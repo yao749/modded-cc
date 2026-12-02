@@ -104,13 +104,13 @@ use crate::commands::receipts::ReceiptRange;
 use crate::commands::requests::RequestLogFilters;
 use crate::commands::statistics::{BreakdownBy, StatsRange};
 use crate::commands::subscriptions::{
-    CreateSubscriptionInput, ProbeCustomModelsInput, SaveModelPoolInput, SubscriptionPatch,
+    CreateSubscriptionInput, ProbeCustomModelsInput, SubscriptionPatch,
 };
-use crate::commands::virtual_models::UpdateVirtualModelInput;
+use crate::commands::virtual_models::{CustomVirtualModelDto, CustomVirtualModelInput, UpdateVirtualModelInput};
 use crate::settings::model::SettingsPatch;
 use crate::subscription::model::KiroDisguise;
 use crate::subscription::quota::TokenQuotas;
-use crate::subscription::schedule::{EnableWindow, SlotSchedules};
+use crate::subscription::schedule::SlotSchedules;
 
 /// 网页 / TUI 通道上被拒绝的 command 的统一回复。
 const DESKTOP_ONLY: &str = "此操作只能在桌面 app 里执行";
@@ -120,10 +120,14 @@ web_commands! {
     // providers
     list_providers() => commands::providers::list_providers(st).await,
     // subscriptions
-    list_subscriptions(group: Option<String>) => commands::subscriptions::list_subscriptions(st, args.group).await,
+    list_subscriptions() => commands::subscriptions::list_subscriptions(st).await,
     get_subscription(id: String) => commands::subscriptions::get_subscription(st, args.id).await,
+    clone_subscription(id: String, display_name: String) => commands::subscriptions::clone_subscription(st, args.id, args.display_name).await,
     create_subscription(input: CreateSubscriptionInput) => commands::subscriptions::create_subscription(st, args.input).await,
+    preview_outbound_headers(subscription_id: String, header_policy: crate::subscription::header_policy::HeaderPolicy, headers: std::collections::BTreeMap<String, String>, auth_header_name: Option<String>, auth_header_format: Option<crate::provider::model::AuthHeaderFormat>) => commands::header_preview::preview_outbound_headers(st, args.subscription_id, args.header_policy, args.headers, args.auth_header_name, args.auth_header_format).await,
     update_subscription(id: String, patch: SubscriptionPatch) => commands::subscriptions::update_subscription(st, args.id, args.patch).await,
+    preview_subscription_rebuild(id: String) => commands::subscriptions::preview_subscription_rebuild(st, args.id).await,
+    rebuild_subscription_connection(id: String) => commands::subscriptions::rebuild_subscription_connection(st, args.id).await,
     update_subscription_key(id: String, new_key: String) => commands::subscriptions::update_subscription_key(st, args.id, args.new_key).await,
     delete_subscription(id: String) => commands::subscriptions::delete_subscription(st, args.id).await,
     set_subscription_enabled(id: String, enabled: bool) => commands::subscriptions::set_subscription_enabled(st, args.id, args.enabled).await,
@@ -133,14 +137,17 @@ web_commands! {
     refresh_subscription_balance(id: String) => commands::subscriptions::refresh_subscription_balance(st, args.id).await,
     update_token_quotas(id: String, quotas: TokenQuotas) => commands::subscriptions::update_token_quotas(st, args.id, args.quotas).await,
     update_slot_schedules(id: String, schedules: SlotSchedules) => commands::subscriptions::update_slot_schedules(st, args.id, args.schedules).await,
-    update_enable_windows(id: String, windows: Vec<EnableWindow>) => commands::subscriptions::update_enable_windows(st, args.id, args.windows).await,
-    get_host_clock() => commands::subscriptions::get_host_clock().await,
-    reset_total_quota_usage(id: String) => commands::subscriptions::reset_total_quota_usage(st, args.id).await,
+    update_enable_windows(id: String, windows: Vec<crate::subscription::schedule::EnableWindow>) => commands::subscriptions::update_enable_windows(st, args.id, args.windows).await,
     test_pool_connection(id: String, capability: String) => commands::subscriptions::test_pool_connection(st, args.id, args.capability).await,
     test_pool_model(id: String, capability: String, model_name: String) => commands::subscriptions::test_pool_model(st, args.id, args.capability, args.model_name).await,
     load_model_pool(subscription_id: String) => commands::subscriptions::load_model_pool(st, args.subscription_id).await,
-    save_model_pool(input: SaveModelPoolInput) => commands::subscriptions::save_model_pool(st, args.input).await,
+    save_model_pool(input: crate::commands::subscriptions::SaveModelPoolInput) => commands::subscriptions::save_model_pool(st, args.input).await,
+    get_host_clock() => commands::subscriptions::get_host_clock().await,
+    reset_total_quota_usage(id: String) => commands::subscriptions::reset_total_quota_usage(st, args.id).await,
     // ChatGPT OAuth
+    start_chatgpt_browser_flow() => commands::oauth::start_chatgpt_browser_flow(st).await,
+    poll_chatgpt_browser_flow(flow_id: String) => commands::oauth::poll_chatgpt_browser_flow(st, args.flow_id).await,
+    cancel_chatgpt_browser_flow(flow_id: Option<String>) => commands::oauth::cancel_chatgpt_browser_flow(st, args.flow_id).await,
     start_chatgpt_device_flow() => commands::oauth::start_chatgpt_device_flow(st).await,
     poll_chatgpt_device_code(device_code: String) => commands::oauth::poll_chatgpt_device_code(st, args.device_code).await,
     create_chatgpt_oauth_subscription(input: CreateChatGptOAuthSubscriptionInput) => commands::oauth::create_chatgpt_oauth_subscription(st, args.input).await,
@@ -155,23 +162,36 @@ web_commands! {
     forget_kiro_oauth_cache(subscription_id: String) => commands::oauth::forget_kiro_oauth_cache(st, args.subscription_id).await,
     update_kiro_disguise_fields(subscription_id: String, disguise: KiroDisguise) => commands::oauth::update_kiro_disguise_fields(st, args.subscription_id, args.disguise).await,
     // virtual models
+    list_custom_virtual_models() => commands::virtual_models::list_custom_virtual_models(st).await,
+    create_custom_virtual_model(model: CustomVirtualModelDto) => commands::virtual_models::create_custom_virtual_model(st, args.model).await,
+    update_custom_virtual_model(name: String, input: CustomVirtualModelInput) => commands::virtual_models::update_custom_virtual_model(st, args.name, args.input).await,
+    delete_custom_virtual_model(name: String) => commands::virtual_models::delete_custom_virtual_model(st, args.name).await,
     list_virtual_models() => commands::virtual_models::list_virtual_models(st).await,
+    update_virtual_model(name: String, input: UpdateVirtualModelInput) => commands::virtual_models::update_virtual_model(st, args.name, args.input).await,
     list_model_pools() => commands::virtual_models::list_model_pools(st).await,
     list_pool_subscription_order() => commands::virtual_models::list_pool_subscription_order(st).await,
     reorder_pool_subscriptions(order: Vec<String>) => commands::virtual_models::reorder_pool_subscriptions(st, args.order).await,
-    update_virtual_model(name: String, input: UpdateVirtualModelInput) => commands::virtual_models::update_virtual_model(st, args.name, args.input).await,
     // request logs
+    get_request_headers(id: String) => commands::requests::get_request_headers(st, args.id).await,
+    get_request_detail(id: String) => commands::requests::get_request_detail(st, args.id).await,
+    list_session_requests(session_id: String, around_ms: i64, radius: Option<u32>) => commands::requests::list_session_requests(st, args.session_id, args.around_ms, args.radius).await,
+    get_request_facets(filters: Option<RequestLogFilters>) => commands::requests::get_request_facets(st, args.filters).await,
+    get_request_neighbors(id: String, filters: Option<RequestLogFilters>) => commands::requests::get_request_neighbors(st, args.id, args.filters).await,
     list_requests(page: u32, page_size: u32, filters: Option<RequestLogFilters>) => commands::requests::list_requests(st, args.page, args.page_size, args.filters).await,
     export_requests_csv(path: String, filters: Option<RequestLogFilters>) => commands::requests::export_requests_csv(st, args.path, args.filters).await,
     export_requests_csv_text(filters: Option<RequestLogFilters>) => commands::requests::export_requests_csv_text(st, args.filters).await,
     list_supported_client_tools() => commands::requests::list_supported_client_tools().await,
     get_client_activity() => commands::requests::get_client_activity(st).await,
+    get_live_requests(since_ms: Option<i64>) => crate::observability::live_feed::get_live_requests(app, st, args.since_ms).await,
     // statistics / receipts / events
     get_overall_stats(range: StatsRange) => commands::statistics::get_overall_stats(st, args.range).await,
+    get_cost_summary(range: StatsRange) => commands::statistics::get_cost_summary(st, args.range).await,
     get_daily_series(range: StatsRange) => commands::statistics::get_daily_series(st, args.range).await,
     get_breakdown(range: StatsRange, by: BreakdownBy) => commands::statistics::get_breakdown(st, args.range, args.by).await,
     get_token_heatmap(days: u32) => commands::statistics::get_token_heatmap(st, args.days).await,
     get_tool_breakdown(range: StatsRange, limit: u32) => commands::statistics::get_tool_breakdown(st, args.range, args.limit).await,
+    get_subscription_activity() => commands::statistics::get_subscription_activity(st).await,
+    get_request_mix(range: StatsRange) => commands::statistics::get_request_mix(st, args.range).await,
     get_receipt_summary(range: ReceiptRange) => commands::receipts::get_receipt_summary(st, args.range).await,
     list_events(page: u32, page_size: u32, filters: Option<EventFilters>) => commands::events::list_events(st, args.page, args.page_size, args.filters).await,
     // settings / proxy
@@ -185,6 +205,26 @@ web_commands! {
     // release notes
     get_release_notes() => commands::release_notes::get_release_notes(st).await,
     mark_release_notes_seen() => commands::release_notes::mark_release_notes_seen(st).await,
+    // plugins: 读已安装的两边都开放; 下载 / 安装 / 卸载会改宿主机文件, 只能在桌面窗口
+    list_plugins() => commands::plugins::list_plugins(st).await,
+    load_plugin(id: String) => commands::plugins::load_plugin(st, args.id).await,
+    stage_plugin_from_github(link: String) => Err::<(), AppError>(AppError::BadRequest(DESKTOP_ONLY.into())),
+    stage_plugin_from_dir(path: String) => Err::<(), AppError>(AppError::BadRequest(DESKTOP_ONLY.into())),
+    install_staged_plugin(staging_id: String, community_sha256: Option<String>) => Err::<(), AppError>(AppError::BadRequest(DESKTOP_ONLY.into())),
+    discard_staged_plugin(staging_id: String) => Err::<(), AppError>(AppError::BadRequest(DESKTOP_ONLY.into())),
+    uninstall_plugin(id: String) => Err::<(), AppError>(AppError::BadRequest(DESKTOP_ONLY.into())),
+    // 启用会改变 app 行为 (厂商出现在列表里 / 以后的规则改请求), 只在桌面; 停用是安全方向, 两边都开放
+    enable_plugin(id: String) => Err::<(), AppError>(AppError::BadRequest(DESKTOP_ONLY.into())),
+    disable_plugin(id: String) => commands::plugins::disable_plugin(st, args.id).await,
+    set_plugin_params(id: String, params: serde_json::Map<String, Value>) => commands::plugins::set_plugin_params(st, args.id, args.params).await,
+    test_notifier_plugin(id: String) => Err::<(), AppError>(AppError::BadRequest(DESKTOP_ONLY.into())),
+    list_notifier_deliveries(id: String) => commands::plugins::list_notifier_deliveries(st, args.id).await,
+    list_plugin_virtual_models() => commands::plugins::list_plugin_virtual_models(st).await,
+    test_search_plugin(id: String) => Err::<(), AppError>(AppError::BadRequest(DESKTOP_ONLY.into())),
+    test_desktop_notification() => Err::<(), AppError>(AppError::BadRequest(DESKTOP_ONLY.into())),
+    reorder_plugins(plugin_type: String, ordered_ids: Vec<String>) => Err::<(), AppError>(AppError::BadRequest(DESKTOP_ONLY.into())),
+    dry_run_rules_plugin(id: String, params: Option<serde_json::Map<String, Value>>, limit: Option<u32>) => commands::plugins::dry_run_rules_plugin(st, args.id, args.params, args.limit).await,
+    fetch_community_index() => Err::<(), AppError>(AppError::BadRequest(DESKTOP_ONLY.into())),
     // onboarding
     get_onboarding_state() => commands::onboarding::get_onboarding_state(st).await,
     complete_onboarding() => commands::onboarding::complete_onboarding(st).await,
@@ -202,8 +242,8 @@ web_commands! {
     // TLS
     tls_get_status() => commands::tls::tls_get_status(st).await,
     tls_get_ca_pem_path() => commands::tls::tls_get_ca_pem_path(st).await,
-    tls_export_ca_pem(dest: String) => commands::tls::tls_export_ca_pem(st, args.dest).await,
-    tls_get_ca_pem_text() => commands::tls::tls_get_ca_pem_text(st).await,
+    tls_export_ca_zip() => Err::<(), AppError>(AppError::BadRequest(DESKTOP_ONLY.into())),
+    tls_get_ca_zip_bytes() => commands::tls::tls_get_ca_zip_bytes(st).await,
     tls_regenerate_leaf() => commands::tls::tls_regenerate_leaf(st).await,
     // 配置导入导出。带密钥导出会把全部 API Key 写进文件, 网页界面从设计上读不到任何 Key, 所以只留桌面端。
     export_config() => Err::<(), AppError>(AppError::BadRequest(DESKTOP_ONLY.into())),
@@ -217,6 +257,10 @@ web_commands! {
     install_tui_command() => Err::<(), AppError>(AppError::BadRequest(DESKTOP_ONLY.into())),
     uninstall_tui_command() => Err::<(), AppError>(AppError::BadRequest(DESKTOP_ONLY.into())),
     // 托盘只属于桌面 app; 前端也只在桌面运行时才调它
+    get_live_sessions() => Err::<(), AppError>(AppError::BadRequest(DESKTOP_ONLY.into())),
+    session_monitor_status() => Err::<(), AppError>(AppError::BadRequest(DESKTOP_ONLY.into())),
+    session_monitor_client_version(client: crate::session_monitor::Client) => Err::<(), AppError>(AppError::BadRequest(DESKTOP_ONLY.into())),
+    configure_session_monitor(client: crate::session_monitor::Client, action: crate::session_monitor::MonitorAction) => Err::<(), AppError>(AppError::BadRequest(DESKTOP_ONLY.into())),
     set_tray_update() => Err::<(), AppError>(AppError::BadRequest(DESKTOP_ONLY.into())),
     // Claude Code integration
     read_claude_code_settings() => commands::integrations::read_claude_code_settings(st).await,
@@ -279,7 +323,8 @@ mod tests {
     #[test]
     fn host_mutating_tui_commands_are_refusal_stubs_here() {
         let src = include_str!("api.rs");
-        for name in ["install_tui_command", "uninstall_tui_command"] {
+        // tls_export_ca_zip 同理: 写宿主机任意路径。
+        for name in ["install_tui_command", "uninstall_tui_command", "tls_export_ca_zip"] {
             assert!(REGISTERED.contains(&name), "{name} 必须登记 (两边集合要一致)");
             let line = src
                 .lines()
@@ -287,6 +332,33 @@ mod tests {
                 .unwrap_or_else(|| panic!("找不到 {name} 的登记行"));
             assert!(line.contains("DESKTOP_ONLY") && line.contains("Err::<"), "{name} 不是拒绝桩: {line}");
             assert!(!line.contains("commands::tui::"), "{name} 调到了真实实现: {line}");
+        }
+    }
+
+    /// 插件的下载 / 安装 / 卸载会改宿主机文件 (app_data_dir/plugins), 网页 / TUI 通道必须是拒绝桩。
+    #[test]
+    fn host_mutating_plugin_commands_are_refusal_stubs_here() {
+        let src = include_str!("api.rs");
+        for name in [
+            "stage_plugin_from_github",
+            "stage_plugin_from_dir",
+            "install_staged_plugin",
+            "discard_staged_plugin",
+            "uninstall_plugin",
+            "fetch_community_index",
+            "enable_plugin",
+            "test_notifier_plugin",
+            "test_search_plugin",
+            "test_desktop_notification",
+            "reorder_plugins",
+        ] {
+            assert!(REGISTERED.contains(&name), "{name} 必须登记 (两边集合要一致)");
+            let line = src
+                .lines()
+                .find(|l| l.trim_start().starts_with(&format!("{name}(")))
+                .unwrap_or_else(|| panic!("找不到 {name} 的登记行"));
+            assert!(line.contains("DESKTOP_ONLY") && line.contains("Err::<"), "{name} 不是拒绝桩: {line}");
+            assert!(!line.contains("commands::plugins::"), "{name} 调到了真实实现: {line}");
         }
     }
 
@@ -350,7 +422,7 @@ mod tests {
             "relaunch_app",
             "download_install_update",
             "export_requests_csv_text",
-            "tls_get_ca_pem_text",
+            "tls_get_ca_zip_bytes",
             "list_lan_addresses",
         ] {
             assert!(names.contains(&must), "{must} 未登记");

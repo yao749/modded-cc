@@ -261,6 +261,7 @@ mod tests {
             status: RequestStatus::Success,
             http_status: Some(200),
             ttft_ms: None,
+            first_content_ms: None,
             total_latency_ms: Some(100),
             upstream_input_tokens: Some(10),
             upstream_output_tokens: Some(20),
@@ -269,6 +270,8 @@ mod tests {
             retry_count: 0,
             error_message: None,
             upstream_response_body: None,
+            monitor_session: None,
+            trace_id: None,
             client_tool: None,
             client_user_agent: None,
             client_version: None,
@@ -280,6 +283,9 @@ mod tests {
             effort_source: None,
             upstream_effort: None,
             tool_calls: crate::proxy::tool_log::ToolLogFields::empty(),
+            headers: crate::proxy::header_log::HeaderLogFields::none(),
+            net: crate::proxy::net_timing::NetTimingFields::none(),
+            plugins_applied: None,
         }
     }
 

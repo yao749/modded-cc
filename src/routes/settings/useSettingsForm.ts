@@ -31,7 +31,7 @@ export function useSettingsForm() {
   const [proxyMode, setProxyMode] = useState<ProxyMode>("http");
   const [httpsPort, setHttpsPort] = useState<number>(23457);
   const [listenAll, setListenAll] = useState(false);
-  const [maxBodyMb, setMaxBodyMb] = useState(32);
+  const [maxBodyMb, setMaxBodyMb] = useState(128);
   const [autostart, setAutostart] = useState(false);
   const [retentionDays, setRetentionDays] = useState(30);
   const [dbLimitMb, setDbLimitMb] = useState(500);
@@ -40,9 +40,17 @@ export function useSettingsForm() {
   const [corsAllowOrigin, setCorsAllowOrigin] = useState("*");
   const [preferredLanguage, setPreferredLanguage] = useState<LanguagePref>("system");
   const [debugMode, setDebugMode] = useState(false);
+  const [logRequestHeaders, setLogRequestHeaders] = useState(true);
   const [webUiEnabled, setWebUiEnabled] = useState(false);
   const [webUiAuthEnabled, setWebUiAuthEnabled] = useState(true);
   const [tuiEnabled, setTuiEnabled] = useState(false);
+  const [desktopNotificationsEnabled, setDesktopNotificationsEnabled] = useState(false);
+  const [desktopNotificationEvents, setDesktopNotificationEvents] = useState<string[]>([
+    "subscription.auth_failed",
+    "subscription.quota_reached",
+    "proxy.stopped",
+  ]);
+  const [dailySummaryTime, setDailySummaryTime] = useState("21:00");
 
   // 仅在首次拿到 settings.data 时灌入本地 state. 后续 mutate refetch
   // 不再回灌, 否则会覆盖用户正在 input 里编辑但尚未 blur 的值 (port/cors origin 跳光标).
@@ -54,7 +62,7 @@ export function useSettingsForm() {
     setProxyMode(settings.data.proxy_mode ?? "http");
     setHttpsPort(settings.data.https_port ?? 23457);
     setListenAll(settings.data.listen_all);
-    setMaxBodyMb(settings.data.max_request_body_mb ?? 32);
+    setMaxBodyMb(settings.data.max_request_body_mb ?? 128);
     setAutostart(settings.data.autostart);
     setRetentionDays(settings.data.log_retention_days);
     setDbLimitMb(settings.data.db_size_limit_mb);
@@ -63,9 +71,19 @@ export function useSettingsForm() {
     setCorsAllowOrigin(settings.data.cors_allow_origin);
     setPreferredLanguage(settings.data.preferred_language ?? "system");
     setDebugMode(settings.data.debug_mode ?? false);
+    setLogRequestHeaders(settings.data.log_request_headers ?? true);
     setWebUiEnabled(settings.data.web_ui_enabled);
     setWebUiAuthEnabled(settings.data.web_ui_auth_enabled);
     setTuiEnabled(settings.data.tui_enabled);
+    setDesktopNotificationsEnabled(settings.data.desktop_notifications_enabled ?? false);
+    setDesktopNotificationEvents(
+      settings.data.desktop_notification_events ?? [
+        "subscription.auth_failed",
+        "subscription.quota_reached",
+        "proxy.stopped",
+      ],
+    );
+    setDailySummaryTime(settings.data.daily_summary_time ?? "21:00");
     initializedRef.current = true;
   }, [settings.data]);
 
@@ -106,6 +124,10 @@ export function useSettingsForm() {
     setDebugMode(next);
     await patch({ debug_mode: next });
   }
+  async function changeLogRequestHeaders(next: boolean) {
+    setLogRequestHeaders(next);
+    await patch({ log_request_headers: next });
+  }
   async function changeListenAll(next: boolean) {
     setListenAll(next);
     await patch({ listen_all: next });
@@ -143,12 +165,12 @@ export function useSettingsForm() {
     await patch({ auth_enabled: next });
   }
   async function changeWebUiEnabled(next: boolean) {
-    if (!next && runtime.kind === "web" && !confirm(t("settings.webUi.selfDisable.confirm"))) return;
+    if (!next && runtime.kind === "web" && !(await runtime.confirm(t("settings.webUi.selfDisable.confirm")))) return;
     setWebUiEnabled(next);
     await patch({ web_ui_enabled: next });
   }
   async function changeWebUiAuthEnabled(next: boolean) {
-    if (!next && !confirm(t("settings.webUi.auth.confirmOff"))) return;
+    if (!next && !(await runtime.confirm(t("settings.webUi.auth.confirmOff")))) return;
     if (next && runtime.kind === "web") alert(t("settings.webUi.auth.relogin"));
     setWebUiAuthEnabled(next);
     await patch({ web_ui_auth_enabled: next });
@@ -165,6 +187,23 @@ export function useSettingsForm() {
   async function changeCorsOrigin(next: string) {
     await patch({ cors_allow_origin: next });
   }
+  async function changeDesktopNotificationsEnabled(next: boolean) {
+    setDesktopNotificationsEnabled(next);
+    await patch({ desktop_notifications_enabled: next });
+  }
+  async function toggleDesktopNotificationEvent(eventName: string, checked: boolean) {
+    const next = checked
+      ? Array.from(new Set([...desktopNotificationEvents, eventName]))
+      : desktopNotificationEvents.filter((e) => e !== eventName);
+    setDesktopNotificationEvents(next);
+    await patch({ desktop_notification_events: next });
+  }
+  async function changeDailySummaryTime(next: string) {
+    setDailySummaryTime(next);
+    if (/^\d{2}:\d{2}$/.test(next)) {
+      await patch({ daily_summary_time: next });
+    }
+  }
 
   async function restartProxy() {
     // 保存失败已在 patch 里提示过, 这里只等它结束
@@ -178,7 +217,7 @@ export function useSettingsForm() {
         https_port: s.https_port ?? 23457,
         listen_all: s.listen_all,
       });
-      if (warn && !confirm(t(warn))) return;
+      if (warn && !(await runtime.confirm(t(warn)))) return;
     }
     restartInFlightRef.current = true;
     try {
@@ -218,13 +257,18 @@ export function useSettingsForm() {
     setCorsAllowOrigin,
     preferredLanguage,
     debugMode,
+    logRequestHeaders,
     webUiEnabled,
     webUiAuthEnabled,
     tuiEnabled,
+    desktopNotificationsEnabled,
+    desktopNotificationEvents,
+    dailySummaryTime,
     changeLanguage,
     changeUpdateSource,
     changeAutoCheckUpdates,
     changeDebugMode,
+    changeLogRequestHeaders,
     changeListenAll,
     changeMaxBodyMb,
     changeProxyPort,
@@ -239,6 +283,9 @@ export function useSettingsForm() {
     changeTuiEnabled,
     changeCorsEnabled,
     changeCorsOrigin,
+    changeDesktopNotificationsEnabled,
+    toggleDesktopNotificationEvent,
+    changeDailySummaryTime,
   };
 }
 

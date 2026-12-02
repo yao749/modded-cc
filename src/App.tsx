@@ -1,22 +1,23 @@
 import { Navigate, Route, Routes } from "react-router";
+import { AgentMonitorPage } from "@/routes/AgentMonitor";
 import { AppShell } from "@/components/layout/AppShell";
 import { VirtualModelsPage } from "@/routes/VirtualModels";
-import { PoolPage } from "@/routes/Pool";
-import { PoolModelsPage } from "@/routes/PoolModels";
-import { PoolSubscriptionNewPage } from "@/routes/PoolSubscriptionNew";
 import { LiveRoutingPage } from "@/routes/LiveRouting";
 import { UpdatesPage } from "@/routes/Updates";
 import { SubscriptionsPage } from "@/routes/Subscriptions";
 import { SubscriptionNewPage } from "@/routes/SubscriptionNew";
 import { SubscriptionEditPage } from "@/routes/SubscriptionEdit";
+import { PoolPage } from "@/routes/Pool";
+import { PoolModelsPage } from "@/routes/PoolModels";
+import { PoolSubscriptionNewPage } from "@/routes/PoolSubscriptionNew";
 import { SettingsPage } from "@/routes/Settings";
 import { LogsPage } from "@/routes/Logs";
+import { RequestDetailPage } from "@/routes/RequestDetail";
 import { StatisticsPage } from "@/routes/Statistics";
 import { ReceiptsPage } from "@/routes/Receipts";
+import { PluginsPage } from "@/routes/Plugins";
 import { AboutPage } from "@/routes/About";
 import { GuidePage } from "@/routes/Guide";
-import { OnboardingDisclaimerPage } from "@/routes/OnboardingDisclaimer";
-import { OnboardingGate } from "@/components/layout/OnboardingGate";
 import { useSubscriptionEventBridge } from "@/hooks/useSubscriptions";
 import { useRouteFlashListener } from "@/hooks/useRouteFlash";
 import { useSettingsEventBridge, useUpdateSourceAutoInit } from "@/hooks/useSettings";
@@ -40,35 +41,27 @@ function AppInner() {
   useUpdaterAutoCheck();
   return (
     <Routes>
-      {/* 免责声明门禁: 全屏顶层路由, 不进 OnboardingGate / AppShell */}
-      <Route path="/onboarding/disclaimer" element={<OnboardingDisclaimerPage />} />
-      {/* 兼容旧链接: 引导壳已删, 旧 /onboarding 转到订阅向导 */}
-      <Route
-        path="/onboarding"
-        element={<Navigate to="/subscriptions/new?onboarding=1" replace />}
-      />
-      <Route
-        element={
-          <OnboardingGate>
-            <AppShell />
-          </OnboardingGate>
-        }
-      >
+      {/* 兼容旧链接: 引导改成主界面上的窗口 (OnboardingHost), 旧的全屏页路由一律回首页 */}
+      <Route path="/onboarding/*" element={<Navigate to="/" replace />} />
+      <Route element={<AppShell />}>
         <Route index element={<Navigate to="/virtual-models" replace />} />
         <Route path="/live-routing" element={<LiveRoutingPage />} />
+        <Route path="/agent-monitor" element={<AgentMonitorPage />} />
         <Route path="/virtual-models" element={<VirtualModelsPage />} />
-        {/* 能力池组 (门户): 池订阅列表 /pool/subscriptions + 池专属编辑页 /pool/subscriptions/:id; 总览矩阵 + 能力虚拟模型 */}
+        <Route path="/subscriptions" element={<SubscriptionsPage />} />
+        <Route path="/subscriptions/new" element={<SubscriptionNewPage />} />
+        <Route path="/subscriptions/:id" element={<SubscriptionEditPage />} />
+        {/* 能力池组: 池订阅列表 / 池专属编辑页 / 池总览矩阵 / 能力虚拟模型 */}
         <Route path="/pool/subscriptions" element={<SubscriptionsPage />} />
         <Route path="/pool/subscriptions/:id" element={<SubscriptionEditPage />} />
         <Route path="/pool" element={<PoolPage />} />
         <Route path="/pool/new" element={<PoolSubscriptionNewPage />} />
         <Route path="/pool/models" element={<PoolModelsPage />} />
-        <Route path="/subscriptions" element={<SubscriptionsPage />} />
-        <Route path="/subscriptions/new" element={<SubscriptionNewPage />} />
-        <Route path="/subscriptions/:id" element={<SubscriptionEditPage />} />
         <Route path="/request-logs" element={<LogsPage />} />
+        <Route path="/request-logs/:id" element={<RequestDetailPage />} />
         <Route path="/statistics" element={<StatisticsPage />} />
         <Route path="/receipts" element={<ReceiptsPage />} />
+        <Route path="/plugins" element={<PluginsPage />} />
         <Route path="/guide" element={<GuidePage />} />
         <Route path="/updates" element={<UpdatesPage />} />
         <Route path="/settings" element={<SettingsPage />} />

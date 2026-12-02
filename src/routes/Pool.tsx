@@ -86,15 +86,21 @@ export function PoolPage() {
     }
   }
 
-  async function refreshEditorModels() {
-    if (!editing) return;
+  /** 刷新模型列表; 返回模型本身, 供 ModelPoolPicker「自动获取并填充」在同一次点击内直接使用 */
+  async function refreshEditorModels(): Promise<ModelInfo[] | null> {
+    if (!editing) return null;
     setModelsLoading(true);
     try {
       const result = await api.refreshModelList(editing);
       // manual_fallback (拉取失败退回手动) 时 models 字段不存在 → 保留原列表
-      if (result.kind === "auto") setEditModels(result.models);
+      if (result.kind === "auto") {
+        setEditModels(result.models);
+        return result.models;
+      }
+      return null;
     } catch {
       // 刷新失败保留原列表
+      return null;
     } finally {
       setModelsLoading(false);
     }
@@ -318,7 +324,7 @@ export function PoolPage() {
               onChange={setDraft}
               models={editModels}
               loading={modelsLoading}
-              onRefresh={() => void refreshEditorModels()}
+              onRefresh={refreshEditorModels}
             />
           )}
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>

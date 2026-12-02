@@ -40,9 +40,85 @@ import type {
 type Step = 1 | 2;
 
 const CUSTOM_VALUE = "custom";
+const CUSTOM_GEMINI_VALUE = "custom-gemini";
+const CUSTOM_GEMINI_INTERACTIONS_VALUE = "custom-gemini-interactions";
+const CUSTOM_OPENAI_VALUE = "custom-openai";
+const CUSTOM_OPENAI_CHAT_VALUE = "custom-openai-chat";
+const CUSTOM_SYSTEMONE_VALUE = "custom-systemone";
+
+type CustomProtocolValue =
+  | typeof CUSTOM_GEMINI_VALUE
+  | typeof CUSTOM_GEMINI_INTERACTIONS_VALUE
+  | typeof CUSTOM_OPENAI_VALUE
+  | typeof CUSTOM_OPENAI_CHAT_VALUE
+  | typeof CUSTOM_SYSTEMONE_VALUE;
+
+const LOCKED_CUSTOM_VALUES: readonly string[] = [
+  CUSTOM_GEMINI_VALUE,
+  CUSTOM_GEMINI_INTERACTIONS_VALUE,
+  CUSTOM_OPENAI_VALUE,
+  CUSTOM_OPENAI_CHAT_VALUE,
+  CUSTOM_SYSTEMONE_VALUE,
+];
+
 const AUTH_PRESETS: Record<"bearer" | "x_api_key", { name: string; format: AuthHeaderFormat; label: string }> = {
   bearer: { name: "Authorization", format: "bearer", label: "Bearer Token" },
   x_api_key: { name: "X-API-Key", format: "raw", label: "X-API-Key" },
+};
+
+const LOCKED_CUSTOM_PRESETS: Record<CustomProtocolValue, {
+  baseUrl: string;
+  messagesPath: string;
+  iconId: string;
+  triggerLabelKey: string;
+  hintKey: string;
+  lockedAuth?: { headerName: string; headerFormat: AuthHeaderFormat; hintKey: string; display: string };
+  protocol: "gemini" | "gemini_interactions" | "openai_responses" | "openai_chat_completions" | "systemone";
+}> = {
+  [CUSTOM_GEMINI_VALUE]: {
+    baseUrl: "https://generativelanguage.googleapis.com",
+    messagesPath: "/v1beta/models/{model}:streamGenerateContent",
+    iconId: "google",
+    triggerLabelKey: "subscriptionNew.customGeminiProvider",
+    hintKey: "subscriptionNew.customGeminiHint",
+    lockedAuth: { headerName: "x-goog-api-key", headerFormat: "raw", hintKey: "subscriptionNew.geminiAuthLocked", display: "x-goog-api-key: <key>" },
+    protocol: "gemini",
+  },
+  [CUSTOM_GEMINI_INTERACTIONS_VALUE]: {
+    baseUrl: "https://generativelanguage.googleapis.com",
+    messagesPath: "/v1beta/interactions",
+    iconId: "google",
+    triggerLabelKey: "subscriptionNew.customGeminiInteractionsProvider",
+    hintKey: "subscriptionNew.customGeminiInteractionsHint",
+    lockedAuth: { headerName: "x-goog-api-key", headerFormat: "raw", hintKey: "subscriptionNew.geminiInteractionsAuthLocked", display: "x-goog-api-key: <key>" },
+    protocol: "gemini_interactions",
+  },
+  [CUSTOM_OPENAI_VALUE]: {
+    baseUrl: "https://api.openai.com",
+    messagesPath: "/v1/responses",
+    iconId: "openai",
+    triggerLabelKey: "subscriptionNew.customOpenaiProvider",
+    hintKey: "subscriptionNew.customOpenaiHint",
+    lockedAuth: { headerName: "Authorization", headerFormat: "bearer", hintKey: "subscriptionNew.openaiAuthLocked", display: "Authorization: Bearer <key>" },
+    protocol: "openai_responses",
+  },
+  [CUSTOM_OPENAI_CHAT_VALUE]: {
+    baseUrl: "https://api.openai.com",
+    messagesPath: "/v1/chat/completions",
+    iconId: "openai",
+    triggerLabelKey: "subscriptionNew.customOpenaiChatProvider",
+    hintKey: "subscriptionNew.customOpenaiChatHint",
+    lockedAuth: { headerName: "Authorization", headerFormat: "bearer", hintKey: "subscriptionNew.openaiChatAuthLocked", display: "Authorization: Bearer <key>" },
+    protocol: "openai_chat_completions",
+  },
+  [CUSTOM_SYSTEMONE_VALUE]: {
+    baseUrl: "https://api.typesafe.ai",
+    messagesPath: "/v1/systemone",
+    iconId: "custom",
+    triggerLabelKey: "subscriptionNew.customSystemoneProvider",
+    hintKey: "subscriptionNew.customSystemoneHint",
+    protocol: "systemone",
+  },
 };
 
 /**
@@ -103,7 +179,9 @@ export function PoolSubscriptionNewPage() {
     [provider, endpointId],
   );
 
-  const isCustom = providerId === CUSTOM_VALUE;
+  const isCustom = providerId === CUSTOM_VALUE || LOCKED_CUSTOM_VALUES.includes(providerId);
+  const isLockedCustom = LOCKED_CUSTOM_VALUES.includes(providerId);
+  const lockedPreset = isLockedCustom ? LOCKED_CUSTOM_PRESETS[providerId as CustomProtocolValue] : null;
   const isChatGptOAuth = provider?.auth.type === "chatgpt_oauth";
   const isKiroOAuth = provider?.auth.type === "kiro_oauth";
   const oauthReady = isChatGptOAuth ? !!oauthResult : isKiroOAuth ? !!kiroPayload : !!apiKey;
@@ -130,6 +208,18 @@ export function PoolSubscriptionNewPage() {
     setApiKey("");
     setDisplayName("");
     setUrlParams({});
+    // 锁定预设预填 base+path; 普通 anthropic 自定义设默认 path
+    if (LOCKED_CUSTOM_VALUES.includes(id)) {
+      const preset = LOCKED_CUSTOM_PRESETS[id as CustomProtocolValue];
+      setCustomBaseUrl(preset.baseUrl);
+      setCustomMessagesPath(preset.messagesPath);
+      if (preset.lockedAuth) {
+        setCustomAuthPreset(preset.lockedAuth.headerFormat === "bearer" ? "bearer" : "x_api_key");
+      }
+    } else if (id === CUSTOM_VALUE) {
+      setCustomBaseUrl("https://api.anthropic.com");
+      setCustomMessagesPath("/v1/messages");
+    }
   }
 
   function handleEndpointChange(id: string) {
@@ -185,17 +275,21 @@ export function PoolSubscriptionNewPage() {
           ...commonFields,
         });
       } else if (isCustom) {
+        const headerName = lockedPreset?.lockedAuth?.headerName ?? AUTH_PRESETS[customAuthPreset].name;
+        const headerFormat = lockedPreset?.lockedAuth?.headerFormat ?? AUTH_PRESETS[customAuthPreset].format;
+        const protocolOverride = lockedPreset ? { protocol: lockedPreset.protocol } : {};
         const input: CreateSubscriptionInput = {
           display_name: displayName,
           api_key: apiKey,
           model_slots: placeholderSlots,
           source: {
             kind: "custom",
-            provider_display_name: customBaseUrl,
+            provider_display_name: displayName,
             base_url: customBaseUrl.trim(),
             messages_path: customMessagesPath.trim(),
-            auth_header_name: AUTH_PRESETS[customAuthPreset].name,
-            auth_header_format: AUTH_PRESETS[customAuthPreset].format,
+            auth_header_name: headerName,
+            auth_header_format: headerFormat,
+            ...protocolOverride,
           },
           routing_group: "pool",
         };
@@ -376,6 +470,36 @@ export function PoolSubscriptionNewPage() {
                   <SelectGroup>
                     <SelectLabel>{t("subscriptionNew.group.custom")}</SelectLabel>
                     <SelectItem value={CUSTOM_VALUE}>{t("subscriptionNew.customProvider")}</SelectItem>
+                    <SelectItem value={CUSTOM_OPENAI_CHAT_VALUE}>
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <ProviderLogo iconId="openai" size={16} />
+                        {t("subscriptionNew.customOpenaiChatProvider")}
+                      </span>
+                    </SelectItem>
+                    <SelectItem value={CUSTOM_OPENAI_VALUE}>
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <ProviderLogo iconId="openai" size={16} />
+                        {t("subscriptionNew.customOpenaiProvider")}
+                      </span>
+                    </SelectItem>
+                    <SelectItem value={CUSTOM_GEMINI_VALUE}>
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <ProviderLogo iconId="google" size={16} />
+                        {t("subscriptionNew.customGeminiProvider")}
+                      </span>
+                    </SelectItem>
+                    <SelectItem value={CUSTOM_GEMINI_INTERACTIONS_VALUE}>
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <ProviderLogo iconId="google" size={16} />
+                        {t("subscriptionNew.customGeminiInteractionsProvider")}
+                      </span>
+                    </SelectItem>
+                    <SelectItem value={CUSTOM_SYSTEMONE_VALUE}>
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <ProviderLogo iconId="custom" size={16} />
+                        {t("subscriptionNew.customSystemoneProvider")}
+                      </span>
+                    </SelectItem>
                   </SelectGroup>
                 </SelectContent>
               </Select>
@@ -403,12 +527,17 @@ export function PoolSubscriptionNewPage() {
             {/* 自定义协议表单 */}
             {isCustom && (
               <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                {lockedPreset && (
+                  <div className="field">
+                    <Label>{t(lockedPreset.hintKey)}</Label>
+                  </div>
+                )}
                 <div className="field">
                   <Label>Base URL</Label>
                   <Input
                     value={customBaseUrl}
                     onChange={(e) => setCustomBaseUrl(e.target.value)}
-                    placeholder="https://api.example.com"
+                    placeholder={lockedPreset?.baseUrl ?? "https://api.example.com"}
                   />
                 </div>
                 <div className="field">
@@ -418,18 +547,39 @@ export function PoolSubscriptionNewPage() {
                     onChange={(e) => setCustomMessagesPath(e.target.value)}
                   />
                 </div>
-                <div className="field">
-                  <Label>{t("subscriptionNew.authMethod")}</Label>
-                  <Select value={customAuthPreset} onValueChange={(v) => setCustomAuthPreset(v as any)}>
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="bearer">Authorization: Bearer</SelectItem>
-                      <SelectItem value="x_api_key">X-API-Key: raw</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
+                {lockedPreset?.lockedAuth ? (
+                  <div className="field">
+                    <Label>{t("subscriptionNew.authMethod")}</Label>
+                    <div
+                      style={{
+                        padding: "8px 12px",
+                        borderRadius: 6,
+                        border: "1px solid var(--line-2)",
+                        background: "var(--surface-2)",
+                        fontSize: 13,
+                        color: "var(--ink-2)",
+                      }}
+                    >
+                      {lockedPreset.lockedAuth.display}
+                    </div>
+                    <div className="muted small" style={{ marginTop: 4 }}>
+                      {t(lockedPreset.lockedAuth.hintKey)}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="field">
+                    <Label>{t("subscriptionNew.authMethod")}</Label>
+                    <Select value={customAuthPreset} onValueChange={(v) => setCustomAuthPreset(v as any)}>
+                      <SelectTrigger>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="bearer">Authorization: Bearer</SelectItem>
+                        <SelectItem value="x_api_key">X-API-Key: raw</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                )}
               </div>
             )}
 

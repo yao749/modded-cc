@@ -26,13 +26,20 @@
   <a href="https://ccrouter.app" target="_blank" rel="noopener">🌐 官方網站ccrouter.app</a>
 </p>
 
-> 🔧 **魔改分支**：本倉庫是 [cc-router](https://github.com/finch-xu/cc-router) 的二次開發（魔改）版，在原版全部功能之上新增：
->
-> - **能力分類模型池** —— 經典四槽之外新增 5 個能力虛擬模型（vision / llm / multimodal / speech / embedding），訂閱支援**依序/輪詢/工作階段親和**三按鈕調度（輪詢模式每個訂閱只試 chain 首模型即換訂閱，流暢均勻），**置頂/置底/打亂/反轉**六按鈕重排，失敗自動降序到隊尾
-> - **失敗即切換訂閱** —— **所有錯誤都切換**（含 401/403 Auth 錯誤），失敗模型沉尾落庫，Retry-After 冷卻 + 全域重試上限防止無限重試，池鏈耗盡後自動繼續試下一個訂閱
-> - **池訂閱定時開關** —— 按星期 + 時段配置開啟視窗，視窗外訂閱自動停用
->
-> 詳見 [魔改功能](#魔改功能)。
+<table align="center">
+  <tr>
+    <td align="center" valign="middle">
+      <a href="https://github.com/finch-xu/cc-router-community" target="_blank" rel="noopener">
+        <img src="assets/sparrow-bakery.svg" alt="Sparrow Bakery" width="220" />
+      </a>
+    </td>
+    <td align="left" valign="middle">
+      <strong>麻雀麵包坊 · cc-router 社群創作中心</strong><br />
+      外掛商店目錄與社群創作中心，匯集介面主題、用量小票等純資料外掛與 AI 製作工具包。<br />
+      <a href="https://github.com/finch-xu/cc-router-community" target="_blank" rel="noopener">https://github.com/finch-xu/cc-router-community</a>
+    </td>
+  </tr>
+</table>
 
 本地執行的大模型聚合閘道，GUI桌面端app，零程式碼部署，把零散的 `Token Plan`、`Coding Plan`、大模型 API 額度聚合成一個虛擬 Plan，一鍵接入 Claude Code、Claude Desktop App、OpenClaw、OpenCode、Codex 等工具 —— 省錢！省 Token！完全本地執行！
 
@@ -75,6 +82,7 @@
 - **出口三協議，訂閱一站調度** —— 內建 24 家廠商預設（DeepSeek、Qwen、Kimi、MiMo、MiniMax、GLM、Claude、OpenAI、Gemini 等），任何 Anthropic / OpenAI / Gemini 相容端點也能直接配進來
 - **聚合所有模型Token** —— 依序 / 輪詢 / 工作階段親和、自動切換、故障轉移
 - **用量小票** —— token 用量一鍵匯出成一張「超市小票」樣式的消費憑證，曬圖、留檔都方便
+- **Sparrow Bakery 外掛中心** —— 內建純資料外掛商店與創作中心，支援介面主題、小票主題、廠商描述、計價表、路由/脫敏規則與告警通知六類外掛，不執行任何程式碼，詳見 [Sparrow Bakery](#sparrow-bakery)
 - **四語完整翻譯** —— 简体中文 / 繁體中文 / English / 日本語，可跟隨系統或在設定頁手動切換
 - **桌面 / 網頁 / 終端機三種介面** —— 除了桌面 GUI，還能在瀏覽器裡開啟與桌面完全相同的[網頁介面](#網頁介面可選預設關閉)，或用[終端機 TUI 介面](#終端機介面可選預設關閉)在命令列裡管理訂閱、檢視即時路由與請求紀錄
 - **虛擬模型多別名** —— fable / opus / sonnet / haiku 四個槽位各識別多種命名，以 opus 為例，`model-opus` / `claude-opus-4-7` / `anthropic/model-opus` / `anthropic/claude-opus-4-7` 都路由到同一虛擬模型，工具用什麼命名都不挑
@@ -84,11 +92,14 @@
 <table align="center">
   <tr>
     <td align="center" width="50%"><img src="assets/screenshots/zh/routing.png" alt="cc-router 即時路由頁截圖" /><br /><sub><b>即時路由</b> · 請求流向一圖看全</sub></td>
-    <td align="center" width="50%"><img src="assets/screenshots/zh/models.png" alt="cc-router 虛擬模型設定頁截圖" /><br /><sub><b>虛擬模型</b> · 拖曳排訂閱優先順序</sub></td>
+    <td align="center" width="50%"><img src="assets/screenshots/zh/models.png" alt="cc-router 虛擬模型設定頁截圖" /><br /><sub><b>虛擬模型</b> · 拖曳排訂閱優先順序與分時段路由</sub></td>
   </tr>
   <tr>
-    <td align="center" width="50%"><img src="assets/screenshots/zh/logs.png" alt="cc-router 請求紀錄頁截圖" /><br /><sub><b>請求紀錄</b> · 每次請求的模型、耗時與 token</sub></td>
+    <td align="center" width="50%"><img src="assets/screenshots/zh/logs.png" alt="cc-router 請求紀錄詳情頁截圖" /><br /><sub><b>請求詳情</b> · 單次請求的路由、耗時與 token 明細</sub></td>
     <td align="center" width="50%"><img src="assets/screenshots/zh/receipts.png" alt="cc-router 用量小票頁截圖" /><br /><sub><b>用量小票</b> · token 用量匯出成小票</sub></td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2"><img src="assets/screenshots/zh/sparrow-bakery.png" alt="cc-router Sparrow Bakery 社群外掛商店截圖" /><br /><sub><b>Sparrow Bakery</b> · 社群外掛商店與創作中心</sub></td>
   </tr>
   <tr>
     <td align="center" width="50%"><img src="assets/screenshots/zh/tui-overview.png" alt="cc-router 終端機介面總覽頁截圖" /><br /><sub><b>終端機介面總覽</b> · 訂閱健康與額度一屏看完</sub></td>
@@ -185,7 +196,8 @@ cc-router 夾在你的工具和大模型廠商中間：工具從**入口**連進
 - 這是主入口，請求原樣透傳不做協議翻譯，thinking、`output_config.effort`、`cache_control`、圖片、工具呼叫全部按 Anthropic 原生語義工作。
 - Claude Code 的完整 env 範例見上方「在 Claude Code 中使用」；Claude Desktop 需要本地 HTTPS，見[設定教學](https://ccrouter.app/docs/claude-desktop-integration/)。
 - 工作階段親和優先按 `x-claude-code-session-id` 請求頭、其次 `metadata.user_id` 識別工作階段。
-- 在訂閱編輯頁為某條訂閱開啟「透傳客戶端請求頭」後，`anthropic-beta` / `anthropic-version` 等白名單頭會原樣轉發給該上游，按訂閱單獨設定，預設關閉。
+- 每條訂閱可在編輯頁設定「請求頭透傳」：不透傳 / Claude Code 預設集 / 白名單 / 黑名單 / 全部透傳。Anthropic 官方訂閱預設用 Claude Code 預設集（`anthropic-*`、`x-claude-code-*` 等），其餘預設不透傳；憑證類請求頭任何模式都不會轉發。訂閱還可以加自訂請求頭。
+- auto mode 的伺服器端分類器只有 Anthropic 官方上游提供；Claude Code 用到的槽位裡有第三方廠商時會提示「this session isn't eligible」，可設 `CLAUDE_CODE_AUTO_MODE_SERVER=0` 關掉提示（計費不變）。
 
 </details>
 
@@ -362,7 +374,23 @@ curl http://127.0.0.1:23456/v1/systemone \
 
 **虛擬模型：檢視各訂閱的模型與生效時段**
 
-![cc-router 虛擬模型的分時段路由、訂閱與生效時段預覽](assets/screenshots/zh/virtual-model-schedules.png)
+![cc-router 虛擬模型的分時段路由、訂閱與生效時段預覽](assets/screenshots/zh/models.png)
+
+### Sparrow Bakery
+
+**Sparrow Bakery**（麻雀麵包坊）是 cc-router 內建的社群外掛商店與創作中心，用來擴充介面外觀、小票樣式與代理能力。**所有外掛都是純資料描述（顏色、範本、設定、規則），不會執行任何程式碼**。
+
+- **六類外掛** ——
+  - **介面主題**：自訂配色、形狀、紋理與字型，支援安裝前即時「試穿」
+  - **小票主題**：自訂用量小票的排版、風格與字型（如社群範例「麻雀麵包坊」）
+  - **廠商描述**：補充社群維護的廠商接入點與模型探索設定（OAuth 類仍僅限內建）
+  - **計價**：匯入模型價格表，在請求紀錄與資料統計中估算費用
+  - **規則**：宣告式路由改道與請求改寫（如雜活自動走便宜模型、請求前脫敏 API 金鑰與隱私、調整取樣/思考參數等），支援用最近請求紀錄「試執行」驗證，安裝後預設停用
+  - **通知**：透過 Webhook / 推送範本將告警與每日用量彙總送到 Bark、飛書、釘釘、Telegram、Slack、ntfy 等通道（不含 API Key、提示詞與請求標頭），安裝後預設停用，需設定並測試後再手動啟用
+- **三種安裝方式** —— 在桌面端側欄的 **Sparrow Bakery** 頁中，可直接從社群目錄一鍵安裝，也可以透過 GitHub 連結（固定到指定 commit，不自動拉取後續變動）或本機資料夾載入；網頁介面支援瀏覽和使用已安裝外掛，安裝與解除安裝在桌面端完成
+- **社群創作** —— 社群儲存庫 [cc-router-community](https://github.com/finch-xu/cc-router-community) 提供完整規範文件、範例與 AI 製作工具包，歡迎製作並提交自己的外掛
+
+![cc-router Sparrow Bakery 社群外掛商店與創作中心](assets/screenshots/zh/sparrow-bakery.png)
 
 ## 常見問題&使用場景
 
@@ -486,19 +514,6 @@ Get-NetTCPConnection -LocalPort 1420 -State Listen |
 ## 新增 provider
 
 如果你使用`Claude Code`，我提供了一個`SKILL`，可以執行`new-provider`並附加provider的官方文件或介面位址等資訊，能夠自動建立provider的設定。
-
-## 魔改功能
-
-- **能力分類模型池** —— 經典四槽（fable/opus/sonnet/haiku + fallback + jev）之外，新增五個能力分類虛擬模型：`model-vision`（圖像/影片生成）、`model-llm`（大語言模型/純文字）、`model-multimodal`（全模態翻譯）、`model-speech`（語音）、`model-embedding`（向量嵌入），走獨立的模型池路由。可用一般 API Key 建立「池訂閱」，按能力分類維護模型鏈：同類下多個模型按優先級排序，失敗自動降序到隊尾並落庫，與經典四槽訂閱互不連通。訂閱順序管理提供上移/下移/置頂/置底/隨機打亂/反轉六個按鈕；調度策略（依序 / 輪詢 / 工作階段親和）與經典四槽卡片同款顯式三按鈕，每個能力虛擬模型獨立設定。各模式在池鏈下的行為差異：
-  - **依序**：同訂閱 chain 逐個嘗試，全部耗盡才換下一個訂閱（適合信任度高的單一訂閱場景）
-  - **輪詢**：每個訂閱只嘗試 chain 首模型，失敗立刻換訂閱（保證請求均勻打到所有訂閱，失敗模型沉尾下次再試）
-  - **工作階段親和**：釘住的訂閱 chain 內逐個嘗試，耗盡後按輪詢序兜底（同工作階段盡量走同訂閱的備用模型）
-- **失敗即切換訂閱** —— **所有錯誤都切換**（含 401/403 Auth 錯誤），失敗模型自動沉尾落庫；Retry-After 冷卻（30 秒 ~ 30 分鐘）與全域重試上限（15 次）防止無限重試；池鏈耗盡後自動繼續試下一個訂閱，不會卡死在第一條。
-- **訂閱級定時開關**（池訂閱）—— 按星期 + 時段設定「開啟時段」，時段之外訂閱自動停用，用於錯峰使用或只在指定時段啟用某家訂閱。
-
-## 關於原版
-
-本倉庫是 [cc-router](https://github.com/finch-xu/cc-router)（作者 [finch-xu](https://github.com/finch-xu/cc-router)）的二次開發（魔改）分支。除上述魔改外，其餘功能均來自原版，MIT 協定與原版保持一致。
 
 ## 授權條款
 

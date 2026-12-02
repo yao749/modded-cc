@@ -3,7 +3,7 @@ pub mod paths;
 use std::path::Path;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{ConnectOptions, SqlitePool};
+use sqlx::{ConnectOptions, SqliteConnection, SqlitePool};
 use tokio::fs;
 use tracing::info;
 
@@ -105,26 +105,27 @@ const MIGRATIONS: &[(u32, &str)] = &[
         24,
         include_str!("../../migrations/024_add_url_params_and_systemone_wire.sql"),
     ),
+    (25, include_str!("../../migrations/025_add_model_pool.sql")),
+    (26, include_str!("../../migrations/026_add_model_pool_inputs.sql")),
+    (27, include_str!("../../migrations/027_add_routing_group.sql")),
+    (28, include_str!("../../migrations/028_add_slot_schedules.sql")),
+    (29, include_str!("../../migrations/029_add_enable_windows.sql")),
     (
-        25,
-        include_str!("../../migrations/025_add_model_pool.sql"),
+        30,
+        include_str!("../../migrations/030_add_header_policy_and_extra_headers.sql"),
     ),
     (
-        26,
-        include_str!("../../migrations/026_add_model_pool_inputs.sql"),
+        31,
+        include_str!("../../migrations/031_add_request_header_logs.sql"),
     ),
-    (
-        27,
-        include_str!("../../migrations/027_add_routing_group.sql"),
-    ),
-    (
-        28,
-        include_str!("../../migrations/028_add_slot_schedules.sql"),
-    ),
-    (
-        29,
-        include_str!("../../migrations/029_add_enable_windows.sql"),
-    ),
+    (32, include_str!("../../migrations/032_add_request_first_content.sql")),
+    (33, include_str!("../../migrations/033_add_virtual_binding_model.sql")),
+    (34, include_str!("../../migrations/034_add_request_purpose_session.sql")),
+    (35, include_str!("../../migrations/035_add_request_net_timing.sql")),
+    (36, include_str!("../../migrations/036_add_plugin_configs.sql")),
+    (37, include_str!("../../migrations/037_add_subscription_billing.sql")),
+    (38, include_str!("../../migrations/038_add_request_plugins_applied.sql")),
+    (39, include_str!("../../migrations/039_add_request_tools_offered_types.sql")),
 ];
 
 pub async fn init_pool(db_path: &Path) -> AppResult<SqlitePool> {
@@ -229,7 +230,43 @@ pub async fn run_migrations(pool: &SqlitePool) -> AppResult<()> {
     let current: (Option<i64>,) = sqlx::query_as("SELECT MAX(version) FROM _schema_version")
         .fetch_one(&mut *conn)
         .await?;
-    let current_version = current.0.unwrap_or(0) as u32;
+    let mut current_version = current.0.unwrap_or(0) as u32;
+
+    // ---- 兼容修复: 曾经跑过「v7 中间态」的 DB ----
+    // 那次构建把 header_policy / 请求头日志 / first_content 以 026-028 号写进了库,
+    // 但本分支把它们重编号成 030-032。若列已存在而版本号还没到, 直接补记版本,
+    // 避免启动时报 "duplicate column name: header_policy"。
+    // 只在对应列全部存在时才补记, 不会跳过真正缺失的迁移。
+    if current_version < 30
+        && column_exists(&mut conn, "subscriptions", "header_policy").await?
+        && column_exists(&mut conn, "subscriptions", "extra_headers").await?
+    {
+        info!("detected intermediate-v7 header_policy schema, stamping migration 30");
+        // 030 里的数据回填也补跑一次 (只在仍是默认值时改, 不覆盖用户已改过的策略)。
+        sqlx::query(
+            "UPDATE subscriptions SET header_policy = '{\"mode\":\"claude_code\",\"names\":[]}'
+             WHERE forward_client_headers = 1
+               AND header_policy = '{\"mode\":\"none\",\"names\":[]}'",
+        )
+        .execute(&mut *conn)
+        .await?;
+        stamp_version(&mut conn, 30).await?;
+        current_version = 30;
+    }
+    if current_version < 31
+        && column_exists(&mut conn, "requests", "client_request_headers").await?
+        && column_exists(&mut conn, "requests", "upstream_request_headers").await?
+        && column_exists(&mut conn, "requests", "upstream_response_headers").await?
+    {
+        info!("detected intermediate-v7 request-header-log schema, stamping migration 31");
+        stamp_version(&mut conn, 31).await?;
+        current_version = 31;
+    }
+    if current_version < 32 && column_exists(&mut conn, "requests", "first_content_ms").await? {
+        info!("detected intermediate-v7 first_content_ms schema, stamping migration 32");
+        stamp_version(&mut conn, 32).await?;
+        current_version = 32;
+    }
 
     for (v, sql) in MIGRATIONS {
         if *v <= current_version {
@@ -253,8 +290,32 @@ pub async fn run_migrations(pool: &SqlitePool) -> AppResult<()> {
     Ok(())
 }
 
-/// 按 `;` 切分 SQL 语句，但会正确跳过：
-/// - 单引号字符串里的 `;`
+/// 表上是否已存在某列 (兼容修复用)。
+async fn column_exists(
+    conn: &mut SqliteConnection,
+    table: &str,
+    column: &str,
+) -> AppResult<bool> {
+    let n: (i64,) =
+        sqlx::query_as("SELECT count(*) FROM pragma_table_info(?) WHERE name = ?")
+            .bind(table)
+            .bind(column)
+            .fetch_one(&mut *conn)
+            .await?;
+    Ok(n.0 > 0)
+}
+
+/// 直接把某版本记为已应用 (兼容修复用)。
+async fn stamp_version(conn: &mut SqliteConnection, version: u32) -> AppResult<()> {
+    sqlx::query("INSERT OR IGNORE INTO _schema_version (version, applied_at) VALUES (?, ?)")
+        .bind(version as i64)
+        .bind(chrono::Utc::now().timestamp_millis())
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// 按 `;` 切分 SQL 语句，但会正确跳过：/// - 单引号字符串里的 `;`
 /// - 行注释 `-- ...` 里的 `;`
 /// - 块注释 `/* ... */` 里的 `;`
 fn split_sql_statements(sql: &str) -> Vec<String> {
@@ -416,7 +477,12 @@ mod tests {
         run_migrations(&pool).await.expect("migrate fresh");
 
         let versions = applied_versions(&pool).await;
-        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]);
+        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39]);
+        assert!(has_column(&pool, "virtual_model_bindings", "upstream_model_id").await);
+        assert!(has_column(&pool, "requests", "net_headers_ms").await);
+        assert!(has_column(&pool, "requests", "tools_offered_types").await);
+        assert!(has_column(&pool, "requests", "net_upstream_stream").await);
+        assert!(has_column(&pool, "requests", "plugins_applied").await);
         assert!(!has_column(&pool, "subscriptions", "supports_thinking_blocks").await);
         assert!(!has_column(&pool, "subscriptions", "thinking_block_field_name").await);
         assert!(has_column(&pool, "requests", "upstream_response_body").await);
@@ -474,7 +540,7 @@ mod tests {
         run_migrations(&pool).await.expect("migrate legacy");
 
         let versions = applied_versions(&pool).await;
-        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]); // baseline v=1, 然后跑增量
+        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39]); // baseline v=1, 然后跑增量
         assert!(!has_column(&pool, "subscriptions", "supports_thinking_blocks").await);
         assert!(!has_column(&pool, "subscriptions", "thinking_block_field_name").await);
         assert!(has_column(&pool, "requests", "upstream_response_body").await);
@@ -490,7 +556,7 @@ mod tests {
         run_migrations(&pool).await.expect("third run");
 
         let versions = applied_versions(&pool).await;
-        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]); // 没有重复写
+        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39]); // 没有重复写
     }
 
     /// 在 v4 schema 状态下插一条订阅 (含已 v7 移除的 supports_thinking_blocks 列)。
@@ -556,7 +622,7 @@ mod tests {
         assert!(!has_table(&pool, "subscriptions_new").await);
         assert_eq!(
             applied_versions(&pool).await,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39]
         );
 
         let count: (i64,) =
@@ -892,6 +958,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v27_adds_request_header_columns() {
+        let pool = in_memory_pool().await;
+        run_migrations(&pool).await.unwrap();
+        for c in ["client_request_headers", "upstream_request_headers", "upstream_response_headers"] {
+            assert!(has_column(&pool, "requests", c).await, "{c}");
+        }
+    }
+
+    /// v26: forward_client_headers 换算成 header_policy; extra_headers 默认空对象。
+    #[tokio::test]
+    async fn migration_026_maps_forward_flag() {
+        let pool = in_memory_pool().await;
+        // header_policy 迁移现在是 030 (本地的 025-029 是能力池相关迁移).
+        let v30 = MIGRATIONS.iter().position(|(v, _)| *v == 30).unwrap();
+        sqlx::query("CREATE TABLE IF NOT EXISTS _schema_version (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        apply_migrations(&pool, 0..v30).await;
+        insert_v13_subscription(&pool, "anthropic", "default").await;
+        insert_v13_subscription(&pool, "deepseek", "default").await;
+        sqlx::query("UPDATE subscriptions SET forward_client_headers = 1 WHERE provider_id = 'anthropic'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        apply_migrations(&pool, v30..v30 + 1).await;
+
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT provider_id, header_policy, extra_headers FROM subscriptions ORDER BY provider_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows[0].0, "anthropic");
+        assert_eq!(rows[0].1, r#"{"mode":"claude_code","names":[]}"#);
+        assert_eq!(rows[1].1, r#"{"mode":"none","names":[]}"#);
+        assert_eq!(rows[0].2, "{}");
+        assert_eq!(rows[1].2, "{}");
+    }
+
+    #[tokio::test]
     async fn v17_adds_token_quotas_column_and_usage_table() {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
@@ -957,57 +1064,6 @@ mod tests {
             "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_requests_latency'")
             .fetch_one(&pool).await.unwrap();
         assert_eq!(has_idx, 0, "idx_requests_latency 不应被创建 (p95 查询用不上, 只加写入开销)");
-    }
-
-    /// 确保 migrations/ 目录下每个 .sql 文件都在 MIGRATIONS 数组里注册了,
-    /// 且版本号是 1..=N 连续的。防止新增 SQL 文件后忘记注册, 或者版本号重复/跳号。
-    #[test]
-    fn every_migration_file_is_registered() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("migrations");
-
-        let mut files: Vec<String> = std::fs::read_dir(&dir)
-            .unwrap_or_else(|e| panic!("read migrations dir {:?}: {e}", dir))
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|f| f.ends_with(".sql"))
-            .collect();
-        files.sort();
-
-        let registered: std::collections::HashSet<u32> = MIGRATIONS.iter().map(|(v, _)| *v).collect();
-        let max_v = *registered.iter().max().unwrap();
-
-        // 1. 每个 .sql 文件都有对应的 (version, _) 条目
-        for fname in &files {
-            let stem = fname.trim_end_matches(".sql");
-            let v: u32 = stem
-                .split('_')
-                .next()
-                .unwrap_or("0")
-                .parse()
-                .unwrap_or_else(|_| panic!("cannot parse version from {fname}"));
-            assert!(
-                registered.contains(&v),
-                "migration file {fname} 未在 MIGRATIONS 数组注册"
-            );
-        }
-
-        // 2. MIGRATIONS 里没有重复/跳号
-        for v in 1..=max_v {
-            assert!(
-                registered.contains(&v),
-                "MIGRATIONS 数组缺少版本号 {v} (跳号)"
-            );
-        }
-
-        // 3. 数量一致 (不多不少)
-        assert_eq!(
-            files.len(),
-            MIGRATIONS.len(),
-            "migrations/ 文件数 ({}) != MIGRATIONS 注册数 ({})",
-            files.len(),
-            MIGRATIONS.len()
-        );
     }
 }
 

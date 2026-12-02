@@ -9,9 +9,12 @@ use crate::provider::model::{
     ModelDiscovery, SystemoneWire,
 };
 use crate::provider::Provider;
+use crate::subscription::header_policy::HeaderPolicy;
 use crate::subscription::quota::{QuotaPeriod, QuotaUsage, TokenQuotas};
-use crate::subscription::schedule::{effective_model, within_enable_windows, EnableWindow, SlotSchedules, WallClock};
-use crate::virtual_model::model::SubscriptionSlot;
+use crate::subscription::schedule::{
+    effective_model, within_enable_windows, EnableWindow, SlotSchedules, WallClock,
+};
+use crate::virtual_model::model::{CapabilityCategory, SubscriptionSlot};
 
 /// OAuth 凭据元数据, 持久化为 `subscriptions.oauth_metadata` 列 (JSON 字符串).
 ///
@@ -230,6 +233,91 @@ pub struct ModelInfo {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// 按模型名推断出的能力分类; `None` = 判断不出来, 前端「自动获取并填充」会跳过。
+    /// 老缓存 JSON 没有这个字段, `default` 保证仍能反序列化。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inferred_capability: Option<CapabilityCategory>,
+}
+
+impl ModelInfo {
+    /// 统一入口: 构造时顺带按模型名推断能力分类, 避免每个解析分支各写一遍。
+    pub fn new(id: impl Into<String>, display_name: Option<String>) -> Self {
+        let id = id.into();
+        let inferred_capability = infer_capability(&id);
+        Self { id, display_name, inferred_capability }
+    }
+}
+
+/// 按模型名推断能力分类 (供能力池「自动获取并填充」)。
+///
+/// 只做宽松的关键词匹配, 认不出就返回 `None` —— 宁可漏填, 也不要把 embedding/语音
+/// 这类模型一股脑塞进对话链。顺序即优先级: 先排他性强的能力, 最后才落对话模型。
+pub fn infer_capability(id: &str) -> Option<CapabilityCategory> {
+    let s = id.to_ascii_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| s.contains(n));
+
+    // 向量嵌入 / 重排
+    if has(&["embed", "bge-", "bge_", "-bge", "gte-", "e5-", "rerank"]) {
+        return Some(CapabilityCategory::Embedding);
+    }
+    // 语音 (TTS / ASR / 实时语音)
+    if has(&[
+        "whisper", "tts", "asr", "speech", "transcribe", "voice", "audio", "realtime",
+        "cosyvoice", "sensevoice",
+    ]) {
+        return Some(CapabilityCategory::Speech);
+    }
+    // 图像 / 视频生成
+    if has(&[
+        "dall-e", "dalle", "flux", "stable-diffusion", "sdxl", "imagen", "sora", "veo",
+        "kling", "runway", "midjourney", "seedream", "seedance", "cogvideo", "ideogram",
+        "recraft", "imagegen", "text-to-image", "t2i", "i2v", "t2v", "-image", "image-",
+        "-video", "video-",
+    ]) {
+        return Some(CapabilityCategory::Vision);
+    }
+    // 全模态
+    if has(&["omni", "multimodal"]) {
+        return Some(CapabilityCategory::Multimodal);
+    }
+    // 对话 / 语言模型 (宽兜底, 覆盖主流厂商命名)
+    if has(&[
+        "gpt", "claude", "gemini", "gemma", "qwen", "llama", "deepseek", "mistral", "mixtral",
+        "glm", "chatglm", "kimi", "moonshot", "doubao", "ernie", "grok", "command-r", "phi-",
+        "yi-", "baichuan", "minimax", "abab", "hunyuan", "spark", "chat", "instruct",
+        "reasoner", "coder", "sonnet", "opus", "haiku", "fable", "codex", "o1-", "o3-", "o4-",
+    ]) {
+        return Some(CapabilityCategory::Llm);
+    }
+    None
+}
+
+/// 订阅怎么付费 (`subscriptions.billing`)。计价插件对两种都算费用, 包月的显示为「等价按量费用」,
+/// 不与按量订阅的真实花费相加。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Billing {
+    #[default]
+    Metered,
+    Flat,
+}
+
+impl Billing {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Metered => "metered",
+            Self::Flat => "flat",
+        }
+    }
+
+    /// 不认识的值按按量处理 (只影响费用口径, 不值得让订阅加载失败)。
+    pub fn from_db(s: &str) -> Self {
+        if s == "flat" {
+            Self::Flat
+        } else {
+            Self::Metered
+        }
+    }
 }
 
 /// 订阅的持久化字段。对应 `subscriptions` 表。
@@ -258,6 +346,8 @@ pub struct SubscriptionRow {
     pub slot_schedules: SlotSchedules,
     /// 用户设的 token 限额 (cc-router 侧安全阀). 字段缺失 = 该周期不限.
     pub token_quotas: TokenQuotas,
+    /// 包月 / 按量 (migration 033)。只影响费用的显示口径: 包月订阅的费用算作「等价按量费用」。
+    pub billing: Billing,
     pub enabled: bool,
     pub is_auth_failed: bool,
     pub last_error_message: Option<String>,
@@ -270,10 +360,12 @@ pub struct SubscriptionRow {
     pub auth_header_format: AuthHeaderFormat,
     pub required_headers: BTreeMap<String, String>,
     pub forward_headers: Vec<String>,
-    /// 「透传客户端请求头」开关 (migration 020, 默认 false = 历史行为)。
-    /// 打开后 Anthropic 透传路径按 proxy/forward.rs 的内置白名单转发客户端头;
-    /// 翻译类 auth_type 不消费此字段。
-    pub forward_client_headers: bool,
+    /// 客户端请求头透传策略 (migration 026, 取代 forward_client_headers)。
+    /// 只有 Anthropic 透传路径消费 (proxy/forward.rs); 翻译类 auth_type 不读。
+    pub header_policy: HeaderPolicy,
+    /// 用户自定义出站头 (migration 026)。所有订阅可编辑, yaml 重拍不覆盖;
+    /// 发送时经 `resolved_required_headers()` 合并, 同名覆盖 required_headers。
+    pub extra_headers: BTreeMap<String, String>,
     /// 创建时快照的端点协议, 之后不可变 (migration 023)。决定订阅只能绑哪类虚拟模型。
     pub endpoint_protocol: EndpointProtocol,
     /// User-supplied provider params as entered (migration 024). The resolved strings are
@@ -346,11 +438,49 @@ impl SubscriptionRow {
     }
 
     /// Headers as sent upstream: `{api_key}` in values is filled at send time, never stored.
+    /// Outbound configured headers: yaml/custom `required_headers` overlaid with the user's
+    /// `extra_headers` (same name, case-insensitive → extra wins), `{api_key}` filled. Every
+    /// send site (dispatches, ping, model discovery) goes through here, so extra headers reach
+    /// them all.
     pub fn resolved_required_headers(&self) -> BTreeMap<String, String> {
-        self.required_headers
-            .iter()
-            .map(|(k, v)| (k.clone(), crate::provider::url_template::fill_api_key(v, &self.api_key)))
+        self.resolved_required_headers_tagged()
+            .into_iter()
+            .map(|(k, v, _)| (k, v))
             .collect()
+    }
+
+    /// What the request-log classifier needs to tag the outbound headers of
+    /// a path that assembles its own map (see `header_log::classify`).
+    pub fn source_hints(&self) -> crate::proxy::header_log::SourceHints {
+        let mut custom_names: Vec<String> = self.extra_headers.keys().cloned().collect();
+        if self.is_user_defined {
+            custom_names.extend(self.required_headers.keys().cloned());
+        }
+        crate::proxy::header_log::SourceHints {
+            auth_header_name: self.auth_header_name.clone(),
+            custom_names,
+            forward_names: self.forward_headers.clone(),
+        }
+    }
+
+    /// Same headers as [`Self::resolved_required_headers`], each tagged with
+    /// who configured it: yaml `required_headers` are `Provider` (`Custom` on a
+    /// user-defined subscription, whose required headers the user wrote);
+    /// `extra_headers` are `Custom` and replace same-named entries
+    /// case-insensitively. Sorted by name like the BTreeMap projection.
+    pub fn resolved_required_headers_tagged(
+        &self,
+    ) -> Vec<(String, String, crate::proxy::header_source::HeaderSource)> {
+        use crate::proxy::header_source::HeaderSource;
+        let fill = |v: &String| crate::provider::url_template::fill_api_key(v, &self.api_key);
+        let base = if self.is_user_defined { HeaderSource::Custom } else { HeaderSource::Provider };
+        let mut out: BTreeMap<String, (String, HeaderSource)> =
+            self.required_headers.iter().map(|(k, v)| (k.clone(), (fill(v), base))).collect();
+        for (k, v) in &self.extra_headers {
+            out.retain(|existing, _| !existing.eq_ignore_ascii_case(k));
+            out.insert(k.clone(), (fill(v), HeaderSource::Custom));
+        }
+        out.into_iter().map(|(k, (v, s))| (k, v, s)).collect()
     }
 }
 
@@ -442,6 +572,11 @@ pub enum BalanceDetail {
     TopupGranted { topped_up: String, granted: String },
     /// 「充值 X, 已用 Y」(OpenRouter)。
     TopupUsed { topped_up: String, used: String },
+    /// 声明式 `parser: json`: 只有剩余额度, 可选「已用 Y」。
+    Remaining {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        used: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -547,6 +682,9 @@ pub struct SubscriptionDto {
     /// 每槽位分时段规则; 刻意不 skip: 前端声明为必填 (可以是 `{}`).
     #[serde(default)]
     pub slot_schedules: SlotSchedules,
+    /// 包月 / 按量 (计价插件的费用口径)
+    #[serde(default)]
+    pub billing: Billing,
     /// 各槽位此刻实际生效的模型 (按本机本地时间算), 供界面显示「当前生效」.
     #[serde(default)]
     pub slot_models_now: SlotModelsNow,
@@ -566,6 +704,12 @@ pub struct SubscriptionDto {
     /// pool 订阅在 enable_windows 之外时, 这个字段为 false 而 `is_dispatchable` 仍可能为 true。
     #[serde(default)]
     pub is_effectively_dispatchable: bool,
+    /// 路由分组: classic / pool (migration 027)。
+    #[serde(default)]
+    pub routing_group: String,
+    /// 能力池订阅的定时开关窗口 (migration 029)。
+    #[serde(default)]
+    pub enable_windows: Vec<EnableWindow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cooldown_until: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -585,9 +729,12 @@ pub struct SubscriptionDto {
     pub auth_header_format: AuthHeaderFormat,
     pub required_headers: BTreeMap<String, String>,
     pub forward_headers: Vec<String>,
-    /// 「透传客户端请求头」开关. 默认 false 兼容老 DTO 消费者.
+    /// 客户端请求头透传策略.
     #[serde(default)]
-    pub forward_client_headers: bool,
+    pub header_policy: HeaderPolicy,
+    /// 用户自定义出站头.
+    #[serde(default)]
+    pub extra_headers: BTreeMap<String, String>,
     /// 端点协议 (`messages` / `systemone`)。客户端据此决定显示四槽还是 Jev 槽、能绑哪些虚拟模型。
     #[serde(default)]
     pub endpoint_protocol: EndpointProtocol,
@@ -611,12 +758,9 @@ pub struct SubscriptionDto {
     pub provider_names: Option<LocalizedText>,
     pub provider_icon: String,
     pub is_user_defined: bool,
-    /// 路由分组: classic / pool. 默认 classic 兼容老客户端 (migration 027).
+    /// 厂商描述 (内置 yaml 或厂商插件) 已更新, 与订阅的连接快照不一致, 可以「按新描述重建连接」。
     #[serde(default)]
-    pub routing_group: String,
-    /// 订阅级定时开关窗口 (migration 029, 仅能力池订阅用). 空 = 无定时限制.
-    #[serde(default)]
-    pub enable_windows: Vec<EnableWindow>,
+    pub connection_outdated: bool,
     /// api_key 是否非空。DTO 不带 Key 本身; 前端据此提示「待填写 API Key」(导入时缺 Key 的订阅)。
     #[serde(default)]
     pub has_api_key: bool,
@@ -679,6 +823,7 @@ impl SubscriptionRow {
             },
             slot_efforts: SlotEfforts::default(),
             slot_schedules: SlotSchedules::default(),
+            billing: Billing::default(),
             token_quotas: TokenQuotas::default(),
             enabled: true,
             is_auth_failed: false,
@@ -691,7 +836,8 @@ impl SubscriptionRow {
             auth_header_format: AuthHeaderFormat::Bearer,
             required_headers: BTreeMap::new(),
             forward_headers: Vec::new(),
-            forward_client_headers: false,
+            header_policy: HeaderPolicy::none(),
+            extra_headers: BTreeMap::new(),
             endpoint_protocol: EndpointProtocol::Messages,
             url_params: BTreeMap::new(),
             systemone_wire: SystemoneWire::Standard,
@@ -721,6 +867,7 @@ impl SubscriptionDto {
             model_slots: rt.row.model_slots.clone(),
             slot_efforts: rt.row.slot_efforts.clone(),
             slot_schedules: rt.row.slot_schedules.clone(),
+            billing: rt.row.billing,
             slot_models_now: SlotModelsNow::of(&rt.row, WallClock::now()),
             token_quotas: rt.row.token_quotas.clone(),
             quota_usage: {
@@ -748,9 +895,10 @@ impl SubscriptionDto {
             enabled: rt.row.enabled,
             state: rt.state,
             is_dispatchable: rt.is_dispatchable(Utc::now()),
-            is_effectively_dispatchable: {
-                rt.is_dispatchable(Utc::now()) && rt.row.enable_scheduled(crate::subscription::schedule::WallClock::now())
-            },
+            is_effectively_dispatchable: rt.is_dispatchable(Utc::now())
+                && rt.row.enable_scheduled(WallClock::now()),
+            routing_group: rt.row.routing_group.clone(),
+            enable_windows: rt.row.enable_windows.clone(),
             cooldown_until: rt.cooldown_until.map(|t| t.timestamp_millis()),
             last_error_message: rt.last_error_message.clone(),
             last_error_code: rt
@@ -770,7 +918,8 @@ impl SubscriptionDto {
             auth_header_format: rt.row.auth_header_format.clone(),
             required_headers: rt.row.required_headers.clone(),
             forward_headers: rt.row.forward_headers.clone(),
-            forward_client_headers: rt.row.forward_client_headers,
+            header_policy: rt.row.header_policy.clone(),
+            extra_headers: rt.row.extra_headers.clone(),
             endpoint_protocol: rt.row.endpoint_protocol,
             url_params: rt.row.url_params.clone(),
             model_discovery: rt.row.model_discovery.clone(),
@@ -784,14 +933,13 @@ impl SubscriptionDto {
                 snapshot: s.clone(),
             }),
             provider_display_name: rt.row.provider_display_name.clone(),
+            connection_outdated: crate::subscription::rebuild::is_outdated(&rt.row, providers),
             provider_names: providers
                 .get(&rt.row.provider_id)
                 .filter(|_| !rt.row.is_user_defined)
                 .map(|p| p.display_name.clone()),
             provider_icon: rt.row.provider_icon.clone(),
             is_user_defined: rt.row.is_user_defined,
-            routing_group: rt.row.routing_group.clone(),
-            enable_windows: rt.row.enable_windows.clone(),
             has_api_key: !rt.row.api_key.is_empty(),
             auth_type: rt.row.auth_type,
             oauth_account: oauth_account_dto(&rt.row),
@@ -981,6 +1129,70 @@ mod tests {
         assert_eq!(h["cf-aig-gateway-id"], "gw1");
         // the row itself still holds the template
         assert_eq!(row.required_headers["cf-aig-authorization"], "Bearer {api_key}");
+    }
+
+    #[test]
+    fn tagged_required_headers_marks_provider_and_custom() {
+        use crate::proxy::header_source::HeaderSource::{Custom, Provider};
+        let mut row = SubscriptionRow::test_fixture("p", "e");
+        row.required_headers.insert("anthropic-version".into(), "2023-06-01".into());
+        row.required_headers.insert("x-a".into(), "1".into());
+        row.extra_headers.insert("X-A".into(), "2".into());
+        row.extra_headers.insert("x-b".into(), "3".into());
+        let got = row.resolved_required_headers_tagged();
+        assert_eq!(
+            got,
+            vec![
+                ("X-A".to_string(), "2".to_string(), Custom),
+                ("anthropic-version".to_string(), "2023-06-01".to_string(), Provider),
+                ("x-b".to_string(), "3".to_string(), Custom),
+            ]
+        );
+    }
+
+    #[test]
+    fn tagged_required_headers_user_defined_is_custom() {
+        use crate::proxy::header_source::HeaderSource::Custom;
+        let mut row = SubscriptionRow::test_fixture("p", "e");
+        row.is_user_defined = true;
+        row.required_headers.insert("x-team".into(), "p".into());
+        assert_eq!(
+            row.resolved_required_headers_tagged(),
+            vec![("x-team".to_string(), "p".to_string(), Custom)]
+        );
+    }
+
+    #[test]
+    fn source_hints_user_defined_includes_required_names() {
+        let mut row = SubscriptionRow::test_fixture("p", "e");
+        row.auth_header_name = "x-api-key".into();
+        row.required_headers.insert("x-a".into(), "1".into());
+        row.extra_headers.insert("x-b".into(), "2".into());
+        row.forward_headers = vec!["x-c".into()];
+        let h = row.source_hints();
+        assert_eq!(h.auth_header_name, "x-api-key");
+        assert_eq!(h.custom_names, vec!["x-b".to_string()]);
+        assert_eq!(h.forward_names, vec!["x-c".to_string()]);
+        row.is_user_defined = true;
+        let mut names = row.source_hints().custom_names;
+        names.sort();
+        assert_eq!(names, vec!["x-a".to_string(), "x-b".to_string()]);
+    }
+
+    #[test]
+    fn extra_headers_override_required_case_insensitive() {
+        let mut row = SubscriptionRow::test_fixture("p", "e");
+        row.api_key = "k".into();
+        row.required_headers.insert("X-Team".into(), "a".into());
+        row.required_headers.insert("cf-aig-authorization".into(), "Bearer {api_key}".into());
+        row.extra_headers.insert("x-team".into(), "b".into());
+        row.extra_headers.insert("x-new".into(), "{api_key}".into());
+        let h = row.resolved_required_headers();
+        let teams: Vec<_> = h.iter().filter(|(k, _)| k.eq_ignore_ascii_case("x-team")).collect();
+        assert_eq!(teams.len(), 1, "{h:?}");
+        assert_eq!(teams[0].1, "b");
+        assert_eq!(h["x-new"], "k");
+        assert_eq!(h["cf-aig-authorization"], "Bearer k");
     }
 
     #[test]

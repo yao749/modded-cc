@@ -43,6 +43,11 @@ interface Props {
     /** 触发某能力分类的逐行测试 */
     run: (cap: CapabilityCategory) => void;
   };
+  /**
+   * 挂载后自动把 5 个能力分类的已保存模型各测一遍 (池总览「测试」进入时用)。
+   * 等 entries 加载完再触发, 只触发一次; 与 externalTest 互斥 (托管时由父组件跑)。
+   */
+  autoTest?: boolean;
 }
 
 /** 5 个能力分类 Tab + 每类下多个模型行 (可排序/可切换启用/可删除). */
@@ -55,6 +60,7 @@ export function ModelPoolPicker({
   onRefresh,
   disabled,
   externalTest,
+  autoTest,
 }: Props) {
   const [active, setActive] = useState<CapabilityCategory>("llm");
   const [testLoading, setTestLoading] = useState(false);
@@ -79,9 +85,9 @@ export function ModelPoolPicker({
     setActive(c);
   }
 
-  async function runPoolTest() {
+  async function runPoolTest(target: CapabilityCategory = active) {
     if (testLoading) return;
-    const cap = active;
+    const cap = target;
     setTestLoading(true);
     setTestingKey(null);
     try {
@@ -92,31 +98,34 @@ export function ModelPoolPicker({
       );
       const rows = entriesByCap[cap];
 
-      // 先铺一遍状态, 整列立刻有反馈: 未保存/未启用灰掉, 待测的留空转圈
-      const seed: Record<string, PoolTestItem> = { ...testResults };
-      for (const r of rows) {
-        const key = poolTestKey(cap, r.model_name);
-        if (!savedModels.has(r.model_name)) {
-          seed[key] = {
-            model_name: r.model_name,
-            priority: r.priority,
-            enabled: false,
-            ok: false,
-            message: "尚未保存到订阅, 保存后才能测试",
-          };
-        } else if (!r.enabled) {
-          seed[key] = {
-            model_name: r.model_name,
-            priority: r.priority,
-            enabled: false,
-            ok: false,
-            message: "未启用, 跳过测试",
-          };
-        } else {
-          delete seed[key];
+      // 先铺一遍状态, 整列立刻有反馈:
+      //   - 未保存: 标灰 (后端还没这条, 没法测)
+      //   - 未启用: 保留之前的结果 (如果有) — 只是本次不排队测, 不覆盖
+      //   - 已启用且之前测过: 保留 (如果和后端一致); 没测过: 清空, 让队列来测
+      // 用函数式更新合并: 连续测多个能力分类时要保留其他分类已出的结果
+      setTestResults((prev) => {
+        const seed: Record<string, PoolTestItem> = { ...prev };
+        for (const r of rows) {
+          const key = poolTestKey(cap, r.model_name);
+          if (!savedModels.has(r.model_name)) {
+            // 未保存到后端: 强制标灰, 测试不了
+            seed[key] = {
+              model_name: r.model_name,
+              priority: r.priority,
+              enabled: false,
+              ok: false,
+              message: "尚未保存到订阅, 保存后才能测试",
+            };
+          } else if (!r.enabled) {
+            // 未启用: 什么都不写, 保留已有结果 — EntryRow 用 entry.enabled 判断跳过, 不看 testItem
+            continue;
+          } else {
+            // 已启用: 清空旧结果, 让后续 queue 重新测
+            delete seed[key];
+          }
         }
-      }
-      setTestResults(seed);
+        return seed;
+      });
 
       // 逐行测试: 每测完一个就写一个结果, 颜色立刻出现, 不等整条链跑完
       const queue = rows.filter((r) => r.enabled && savedModels.has(r.model_name));
@@ -148,6 +157,20 @@ export function ModelPoolPicker({
       setTestLoading(false);
     }
   }
+
+  // 「?test=1」进入时自动测一轮: 等条目从后端加载完 (父组件异步 set) 再跑, 只跑一次
+  const autoTested = useRef(false);
+  useEffect(() => {
+    if (!autoTest || externalTest || autoTested.current || entries.length === 0) return;
+    autoTested.current = true;
+    void (async () => {
+      for (const cap of CAPABILITIES) {
+        setActive(cap);
+        await runPoolTest(cap);
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoTest, externalTest, entries.length]);
 
   // 同一能力分类下按 priority 排序
   const entriesByCap = useMemo(() => {
@@ -281,7 +304,8 @@ export function ModelPoolPicker({
     setAutoFillAllMsg(null);
     try {
       let list: ModelInfo[] | null = models;
-      if (!list || list.length === 0) {
+      // 空列表, 或老缓存里没有推断字段 (后端补上 inferred_capability 之前存的) → 重新拉一次
+      if (!list || list.length === 0 || list.every((m) => !m.inferred_capability)) {
         const fetched = await onRefresh?.();
         if (fetched && fetched.length > 0) list = fetched;
       }
@@ -648,7 +672,8 @@ function EntryRow({
         opacity: entry.enabled ? 1 : 0.55,
       }}
     >
-      {/* 连通性状态图标: 测试中→蓝圈转圈 / 未测试→虚线圈问号 / 成功→绿圆白勾 / 失败→红圆白叉 / 未启用→灰圆白减号 */}
+      {/* 连通性状态图标: 测试中→蓝圈转圈 / 未测试→虚线圈问号 / 成功→绿圆白勾 / 失败→红圆白叉.
+          未启用行靠外层 opacity 0.55 灰化区分, 图标保留已测结果 (用户可以看到"关掉的模型能不能连通, 决定要不要重开"). */}
       {testing ? (
         <div
           style={{
@@ -679,25 +704,9 @@ function EntryRow({
             border: "1.5px dashed #9ca3af",
             background: "transparent",
           }}
-          title="未测试 — 点击右上角「全部测试」按钮批量探测"
+          title={entry.enabled ? "未测试 — 点击右上角「全部测试」按钮批量探测" : "未启用, 本次跳过"}
         >
           <CircleHelp size={13} color="#9ca3af" />
-        </div>
-      ) : !testItem.enabled ? (
-        <div
-          style={{
-            width: 22,
-            height: 22,
-            borderRadius: 11,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            flexShrink: 0,
-            background: "#9ca3af",
-          }}
-          title="未启用, 跳过测试"
-        >
-          <Minus size={14} color="#ffffff" strokeWidth={3} />
         </div>
       ) : testItem.ok ? (
         <div
@@ -711,7 +720,7 @@ function EntryRow({
             flexShrink: 0,
             background: "#22c55e",
           }}
-          title={`连通成功${testItem.http_status ? ` · HTTP ${testItem.http_status}` : ""}`}
+          title={`连通成功${testItem.http_status ? ` · HTTP ${testItem.http_status}` : ""}${!entry.enabled ? " · 行已关闭" : ""}`}
         >
           <Check size={14} color="#ffffff" strokeWidth={3} />
         </div>
@@ -727,7 +736,7 @@ function EntryRow({
             flexShrink: 0,
             background: "#ef4444",
           }}
-          title={`连通失败 · ${testItem.message}${testItem.http_status ? ` · HTTP ${testItem.http_status}` : ""}`}
+          title={`连通失败 · ${testItem.message}${testItem.http_status ? ` · HTTP ${testItem.http_status}` : ""}${!entry.enabled ? " · 行已关闭" : ""}`}
         >
           <X size={14} color="#ffffff" strokeWidth={3} />
         </div>

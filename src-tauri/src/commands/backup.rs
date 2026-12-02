@@ -11,7 +11,7 @@ use tokio::sync::RwLock;
 use zeroize::Zeroizing;
 
 use crate::backup::crypto::{self, KdfCost};
-use crate::backup::export::{build_export, SecretOptions, VirtualModelSnapshot};
+use crate::backup::export::{build_export_with_pools, SecretOptions, VirtualModelSnapshot};
 use crate::backup::format::parse_file;
 use crate::backup::import::{self, ImportPreview, ImportReport, LocalState};
 use crate::error::{AppError, AppResult};
@@ -79,15 +79,8 @@ async fn snapshot_vms(state: &AppState) -> Vec<VirtualModelSnapshot> {
     let guard = state.virtual_models.read().await;
     guard
         .values()
-        .map(|c| VirtualModelSnapshot { name: c.name, mode: c.mode, subscription_ids: c.subscription_ids.clone() })
+        .map(|c| VirtualModelSnapshot { name: c.name.clone(), mode: c.mode, subscription_ids: c.subscription_ids.clone(), upstream_models: c.upstream_models.clone() })
         .collect()
-}
-
-async fn snapshot_pools(state: &AppState) -> Vec<crate::subscription::store::ModelPoolEntry> {
-    // 全量模型池条目, 扁平列. 可能为空 (用户没配过池).
-    crate::subscription::store::load_all_model_pools(&state.db)
-        .await
-        .unwrap_or_default()
 }
 
 async fn local_state(state: &AppState) -> LocalState {
@@ -97,15 +90,15 @@ async fn local_state(state: &AppState) -> LocalState {
         .read()
         .await
         .values()
-        .map(|c| (c.name, c.subscription_ids.clone()))
+        .map(|c| (c.name.clone(), c.subscription_ids.clone()))
         .collect();
-    LocalState { existing_ids, bindings, providers: state.providers.clone() }
+    LocalState { existing_ids, bindings, providers: state.providers() }
 }
 
 async fn render_export(state: &AppState, password: Option<Zeroizing<String>>) -> AppResult<(String, usize)> {
     let rows = snapshot_rows(state).await;
     let vms = snapshot_vms(state).await;
-    let pools = snapshot_pools(state).await;
+    let pools = crate::subscription::store::load_all_model_pools(&state.db).await?;
     let token = Zeroizing::new(state.settings.read().await.auth_token.clone());
     let count = rows.len();
     // Argon2 (64 MiB, t=3) takes a few hundred ms; keep it off the async workers.
@@ -115,7 +108,7 @@ async fn render_export(state: &AppState, password: Option<Zeroizing<String>>) ->
             auth_token: token.as_str(),
             cost: KdfCost::DEFAULT,
         });
-        let file = build_export(&rows, &vms, &pools, secrets, env!("CARGO_PKG_VERSION"), Utc::now())?;
+        let file = build_export_with_pools(&rows, &vms, &pools, secrets, env!("CARGO_PKG_VERSION"), Utc::now())?;
         Ok(serde_json::to_string_pretty(&file)?)
     })
     .await
@@ -189,6 +182,7 @@ async fn run_import(state: &AppState, text: String, options: ImportOptions) -> A
         _ => None,
     };
 
+    let _edit = state.route_edits.lock().await;
     let local = local_state(state).await;
     let plan = import::plan(&file, secrets.as_ref(), &local, Utc::now());
     import::apply(&state.db, &plan).await?;
@@ -201,6 +195,9 @@ async fn run_import(state: &AppState, text: String, options: ImportOptions) -> A
     }
     {
         let mut vms = state.virtual_models.write().await;
+        for route in &plan.custom_routes {
+            vms.insert(route.name.clone(), route.clone());
+        }
         for (name, ids) in &plan.bindings {
             if let Some(cfg) = vms.get_mut(name) {
                 cfg.subscription_ids = ids.clone();

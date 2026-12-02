@@ -261,7 +261,7 @@ fn parse_cloudflare_envelope(text: &str) -> Result<Vec<ModelInfo>, DiscoveryErro
         .filter(|m| m.pointer("/task/name").and_then(Value::as_str) == Some("Text Generation"))
         .filter_map(|m| m.get("name").and_then(Value::as_str))
         .filter(|name| !name.starts_with("@cf/cloudflare/clef") && !name.ends_with("-lora"))
-        .map(|name| ModelInfo { id: name.to_string(), display_name: None })
+        .map(|name| ModelInfo::new(name.to_string(), None))
         .collect();
     if out.is_empty() {
         return Err(DiscoveryError::InvalidResponse("Cloudflare 响应中没有可用的对话模型".into()));
@@ -278,10 +278,7 @@ fn parse_openai_envelope(text: &str) -> Result<Vec<ModelInfo>, DiscoveryError> {
     for item in parsed.data {
         let id = item.id.or(item.model);
         let Some(id) = id else { continue };
-        models.push(ModelInfo {
-            id,
-            display_name: item.display_name,
-        });
+        models.push(ModelInfo::new(id, item.display_name));
     }
     if models.is_empty() {
         return Err(DiscoveryError::InvalidResponse("无法解析模型 id".into()));
@@ -326,7 +323,7 @@ fn parse_gemini_envelope(text: &str) -> Result<Vec<ModelInfo>, DiscoveryError> {
             .get("displayName")
             .and_then(|v| v.as_str())
             .map(String::from);
-        out.push(ModelInfo { id, display_name });
+        out.push(ModelInfo::new(id, display_name));
     }
     if out.is_empty() {
         return Err(DiscoveryError::InvalidResponse(

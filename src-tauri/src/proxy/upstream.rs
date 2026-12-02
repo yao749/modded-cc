@@ -19,17 +19,33 @@ pub enum UpstreamResponse {
         /// 原始响应文本。仅在非 2xx 时填充, 用于错误路径诊断展示;
         /// 成功路径不保留, 避免每个响应多 hold 一份 KB 级 String。
         body_text: Option<String>,
-        /// 上游 Retry-After 响应头解析值, clamp 过 [30s, 30min]。
-        retry_after: Option<Duration>,
     },
     Streaming {
         status: StatusCode,
         headers: ReqHeaderMap,
         stream: BoxStream<'static, Result<Bytes, reqwest::Error>>,
-        /// 上游 Retry-After 响应头解析值, clamp 过 [30s, 30min]。
-        retry_after: Option<Duration>,
     },
 }
+
+impl UpstreamResponse {
+    /// Response headers of either variant (request-log capture).
+    pub fn headers(&self) -> &ReqHeaderMap {
+        match self {
+            Self::NonStreaming { headers, .. } | Self::Streaming { headers, .. } => headers,
+        }
+    }
+}
+
+/// User-Agent reqwest adds to every upstream request that does not set one
+/// (Codex / Kiro set their own). Shown in the request log's outbound table.
+pub const DEFAULT_USER_AGENT: &str = concat!("cc-router/", env!("CARGO_PKG_VERSION"));
+
+/// Observability only: reqwest/tower-http inserts this at send time when no
+/// Accept-Encoding is set (including requests with Range in reqwest 0.13.5).
+/// Do not set it on requests ourselves: let reqwest negotiate supported codecs.
+/// The compression socket tests compare logs/preview with the actual wire header
+/// so a dependency upgrade cannot silently make this value stale.
+pub const DEFAULT_ACCEPT_ENCODING: &str = "zstd,gzip,deflate,br";
 
 /// Idle limit of the production upstream client (see [`build_client`]).
 pub const UPSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -45,7 +61,11 @@ pub fn build_client(idle: Duration) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(idle)
-        .user_agent(concat!("cc-router/", env!("CARGO_PKG_VERSION")))
+        .user_agent(DEFAULT_USER_AGENT)
+        // Request-log network timing (proxy/net_timing.rs): same system resolver as reqwest's
+        // default, plus a timer around connect. Neither changes what goes over the wire.
+        .dns_resolver(std::sync::Arc::new(crate::proxy::net_timing::TimedResolver))
+        .connector_layer(crate::proxy::net_timing::TimedConnectLayer)
         .build()
 }
 
@@ -66,30 +86,56 @@ pub async fn send(
     headers: ReqHeaderMap,
     is_streaming: bool,
 ) -> Result<UpstreamResponse, UpstreamError> {
-    let resp = client
-        .post(url)
-        .headers(headers)
-        .body(body)
-        .send()
-        .await?;
+    send_inner(client, url, body, headers, is_streaming).await.0
+}
+
+/// [`send`] plus the attempt's network timing (DNS / connect / response head) for the
+/// request log. Every send point that writes a log row uses this and puts the timing into
+/// its `UpstreamHeaderCapture::net`.
+pub async fn send_timed(
+    client: &reqwest::Client,
+    url: &str,
+    body: Vec<u8>,
+    headers: ReqHeaderMap,
+    is_streaming: bool,
+) -> (Result<UpstreamResponse, UpstreamError>, crate::proxy::net_timing::NetTiming) {
+    crate::proxy::net_timing::measure(
+        url,
+        is_streaming,
+        send_inner(client, url, body, headers, is_streaming),
+    )
+    .await
+}
+
+async fn send_inner(
+    client: &reqwest::Client,
+    url: &str,
+    body: Vec<u8>,
+    headers: ReqHeaderMap,
+    is_streaming: bool,
+) -> (Result<UpstreamResponse, UpstreamError>, crate::proxy::net_timing::ResponseConn) {
+    let resp = match client.post(url).headers(headers).body(body).send().await {
+        Ok(r) => r,
+        Err(e) => return (Err(e.into()), Default::default()),
+    };
+    let conn = crate::proxy::net_timing::response_conn(&resp, std::time::Instant::now());
+    (read_response(resp, is_streaming).await, conn)
+}
+
+async fn read_response(
+    resp: reqwest::Response,
+    is_streaming: bool,
+) -> Result<UpstreamResponse, UpstreamError> {
 
     let status = StatusCode::from_u16(resp.status().as_u16())
         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let resp_headers = resp.headers().clone();
-
-    // Retry-After 解析 (从 reqwest HeaderMap 拿字符串, 纯函数解析避免类型耦合)
-    let retry_after = resp_headers
-        .get("retry-after")
-        .or_else(|| resp_headers.get("Retry-After"))
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| crate::proxy::retry::parse_retry_after_value(s.trim()));
 
     if is_streaming && status.is_success() {
         Ok(UpstreamResponse::Streaming {
             status,
             headers: resp_headers,
             stream: Box::pin(resp.bytes_stream()),
-            retry_after,
         })
     } else {
         // 非流式：完整读取
@@ -102,7 +148,6 @@ pub async fn send(
             headers: resp_headers,
             body,
             body_text,
-            retry_after,
         })
     }
 }

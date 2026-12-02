@@ -73,4 +73,9 @@ CLAUDE.md
 # superpowers 的 spec/plan 工作文档与头脑风暴 mockup 只留本地, 不进仓库
 docs/superpowers/
 .superpowers/
-.workbuddy/
+
+.agents/
+AGENTS.md
+
+# 合并 v7 前的本地归档备份, 不入库
+.merge-archive-*/

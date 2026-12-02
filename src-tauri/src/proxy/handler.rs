@@ -66,14 +66,26 @@ pub async fn messages(
 
     // 识别一次客户端 (UA + stainless headers) + 记录 TCP 对端 IP + 入口端点 + 下游 HTTP 版本,
     // 沿 dispatch 链透传给所有 RequestLogEntry.
+    // 「记录请求头」开关每请求读一次, 入站头在这里脱敏序列化 (proxy/header_log.rs)。
+    let log_headers = state.settings.read().await.log_request_headers;
+    let info = client_fingerprint::identify(&headers);
+    let client_tool = info.tool;
     let ctx = ClientContext {
-        info: client_fingerprint::identify(&headers),
+        trace_id: Some(uuid::Uuid::new_v4().to_string()),
+        info,
         ip: Some(peer.ip().to_string()),
         entry_kind: RequestEntryKind::Messages,
         http_version: Some(format_http_version(version)),
         session_key: session_key::extract(&headers, &parsed, RequestEntryKind::Messages),
-        tools: tool_log::request_tool_shape(&parsed),
-    };
+        monitor_identity: None,
+        net_timing: None,
+        tools: tool_log::request_tool_shape(&parsed).with_purpose(&parsed, client_tool),
+        request_headers_log: crate::proxy::header_log::serialize(&headers, log_headers),
+        log_headers,
+        upstream_request_headers_log: None,
+        upstream_response_headers_log: None,
+        plugins_applied: None,
+    }.with_monitor_identity(&headers, &parsed);
 
     info!(
         %model,
@@ -92,6 +104,15 @@ pub async fn messages(
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "api_error", &e.to_string())
         }
     }
+}
+
+/// POST /v1/messages/count_tokens — see `proxy/count_tokens.rs`.
+pub async fn count_tokens(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    crate::proxy::count_tokens::handle(&state, headers, body).await
 }
 
 pub fn error_body(kind: &str, message: &str) -> serde_json::Value {
@@ -176,15 +197,27 @@ pub async fn responses(
         }
     };
 
+    // 「记录请求头」开关每请求读一次, 入站头在这里脱敏序列化 (proxy/header_log.rs)。
+    let log_headers = state.settings.read().await.log_request_headers;
+    let info = client_fingerprint::identify(&headers);
+    let client_tool = info.tool;
     let ctx = ClientContext {
-        info: client_fingerprint::identify(&headers),
+        trace_id: Some(uuid::Uuid::new_v4().to_string()),
+        info,
         ip: Some(peer.ip().to_string()),
         entry_kind: RequestEntryKind::Responses,
         http_version: Some(format_http_version(version)),
         // 用翻译前的原始 parsed: request_to_anthropic 会丢 prompt_cache_key.
         session_key: session_key::extract(&headers, &parsed, RequestEntryKind::Responses),
-        tools: tool_log::request_tool_shape(&anthropic_body),
-    };
+        monitor_identity: None,
+        net_timing: None,
+        tools: tool_log::request_tool_shape(&anthropic_body).with_purpose(&anthropic_body, client_tool),
+        request_headers_log: crate::proxy::header_log::serialize(&headers, log_headers),
+        log_headers,
+        upstream_request_headers_log: None,
+        upstream_response_headers_log: None,
+        plugins_applied: None,
+    }.with_monitor_identity(&headers, &parsed);
 
     info!(
         %model,
@@ -411,6 +444,16 @@ fn upstream_error_parts(parsed: &Value) -> (String, String) {
 }
 
 /// 把 pipeline 返回的 Anthropic JSON body 翻译成 OpenAI Responses JSON.
+/// 非 JSON 上游错误体的展示文本: 截断到 2 KB (按字符边界); 空 body 用状态码兜底。
+fn non_json_error_text(bytes: &[u8], status: StatusCode) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.trim();
+    if text.is_empty() {
+        return format!("upstream returned {}", status.as_u16());
+    }
+    crate::proxy::pipeline::truncate_body(text, 2048)
+}
+
 async fn translate_json_to_responses(status: StatusCode, body: Body) -> Response {
     let bytes = match axum::body::to_bytes(body, 16 * 1024 * 1024).await {
         Ok(b) => b,
@@ -425,6 +468,11 @@ async fn translate_json_to_responses(status: StatusCode, body: Body) -> Response
     };
     let parsed: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
+        // 上游错误体不是 JSON (网关 HTML 页 / 空 body): pipeline 原样回传了字节,
+        // 这里保留原状态码, 把上游文本当消息, 不能变成 500。
+        Err(_) if !status.is_success() => {
+            return responses_error_response(status, "api_error", &non_json_error_text(&bytes, status));
+        }
         Err(e) => {
             error!(?e, "上游 JSON 解析失败 (responses)");
             return responses_error_response(
@@ -507,14 +555,26 @@ pub async fn chat_completions(
         }
     };
 
+    // 「记录请求头」开关每请求读一次, 入站头在这里脱敏序列化 (proxy/header_log.rs)。
+    let log_headers = state.settings.read().await.log_request_headers;
+    let info = client_fingerprint::identify(&headers);
+    let client_tool = info.tool;
     let ctx = ClientContext {
-        info: client_fingerprint::identify(&headers),
+        trace_id: Some(uuid::Uuid::new_v4().to_string()),
+        info,
         ip: Some(peer.ip().to_string()),
         entry_kind: RequestEntryKind::ChatCompletions,
         http_version: Some(format_http_version(version)),
         // 用翻译前的原始 parsed: 会话键分支读原始 `user` 字段.
         session_key: session_key::extract(&headers, &parsed, RequestEntryKind::ChatCompletions),
-        tools: tool_log::request_tool_shape(&anthropic_body),
+        monitor_identity: None,
+        net_timing: None,
+        tools: tool_log::request_tool_shape(&anthropic_body).with_purpose(&anthropic_body, client_tool),
+        request_headers_log: crate::proxy::header_log::serialize(&headers, log_headers),
+        log_headers,
+        upstream_request_headers_log: None,
+        upstream_response_headers_log: None,
+        plugins_applied: None,
     };
 
     info!(
@@ -565,6 +625,9 @@ async fn translate_json_to_chat(status: StatusCode, body: Body, requested_model:
     };
     let parsed: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
+        Err(_) if !status.is_success() => {
+            return chat_error_response(status, "api_error", &non_json_error_text(&bytes, status));
+        }
         Err(e) => {
             error!(?e, "上游 JSON 解析失败 (chat_completions)");
             return chat_error_response(StatusCode::INTERNAL_SERVER_ERROR, "api_error", "上游响应解析失败");
@@ -616,6 +679,21 @@ fn stream_from_receiver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 上游 4xx 的 body 不是 JSON (HTML / 空) 时, 两个入站翻译入口要保留原状态码,
+    /// 不能因解析失败变成 500 (pipeline 现在原样回传上游错误字节)。
+    #[tokio::test]
+    async fn non_json_upstream_error_keeps_status_on_inbound_entries() {
+        for (status, raw) in [(StatusCode::FORBIDDEN, "<html>blocked</html>"), (StatusCode::NOT_FOUND, "")] {
+            let r = translate_json_to_responses(status, Body::from(raw.to_string())).await;
+            assert_eq!(r.status(), status, "responses: {raw:?}");
+            let c = translate_json_to_chat(status, Body::from(raw.to_string()), "m").await;
+            assert_eq!(c.status(), status, "chat: {raw:?}");
+        }
+        let c = translate_json_to_chat(StatusCode::FORBIDDEN, Body::from("<html>blocked</html>"), "m").await;
+        let b = axum::body::to_bytes(c.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&b).contains("blocked"), "upstream text kept in message");
+    }
 
     #[test]
     fn find_double_newline_lf() {
@@ -754,13 +832,23 @@ pub async fn systemone(
     let Some(model) = parsed.get("model").and_then(|v| v.as_str()).map(str::to_string) else {
         return systemone::error_response(StatusCode::BAD_REQUEST, "invalid_request_error", "缺少 model 字段");
     };
+    // 「记录请求头」开关每请求读一次, 入站头在这里脱敏序列化 (proxy/header_log.rs)。
+    let log_headers = state.settings.read().await.log_request_headers;
     let ctx = ClientContext {
+        trace_id: Some(uuid::Uuid::new_v4().to_string()),
         info: client_fingerprint::identify(&headers),
         ip: Some(peer.ip().to_string()),
         entry_kind: RequestEntryKind::SystemOne,
         http_version: Some(format_http_version(version)),
         session_key: session_key::extract(&headers, &parsed, RequestEntryKind::SystemOne),
+        monitor_identity: None,
+        net_timing: None,
         tools: Default::default(),
+        request_headers_log: crate::proxy::header_log::serialize(&headers, log_headers),
+        log_headers,
+        upstream_request_headers_log: None,
+        upstream_response_headers_log: None,
+        plugins_applied: None,
     };
     info!(%model, client_tool = ?ctx.info.tool, client_ip = ?ctx.ip, "proxy received /v1/systemone request");
     systemone::dispatch(&state, body, model, &ctx).await
@@ -808,17 +896,32 @@ const MODEL_IDS: &[&str] = &[
 ];
 
 /// GET /v1/models
-/// 返回 cc-router 对外暴露的固定模型清单, 无鉴权 (与 /health 同级在 auth_layer 直通).
+/// 内置模型始终可见。代理鉴权开启时，自定义模型只对通过鉴权的客户端可见。
 ///
 /// schema 是 **Anthropic /v1/models + OpenAI /v1/models 超集**: 同时填两边的字段
 /// (`type`+`object`, `display_name`+`owned_by`, `created_at`+`created`),
 /// 两边 SDK 都按 `extra: allow` 忽略未知字段, 共用同一路径对客户端透明。
-pub async fn models() -> Response {
+pub async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
     const CREATED_AT_ISO: &str = "2026-01-01T00:00:00Z"; // Anthropic 字段 (ISO 字符串)
     const CREATED_UNIX: i64 = 1_767_225_600; // OpenAI 字段 (Unix 秒, 同一时刻)
 
-    let data: Vec<serde_json::Value> = MODEL_IDS
-        .iter()
+    let include_custom = {
+        let settings = state.settings.read().await;
+        !settings.auth_enabled
+            || super::middleware::extract_token(&headers).as_deref() == Some(settings.auth_token.as_str())
+    };
+    let mut ids: Vec<String> = MODEL_IDS.iter().map(|id| (*id).to_owned()).collect();
+    if include_custom {
+        let models = state.virtual_models.read().await;
+        let mut custom: Vec<_> = models.values()
+            .filter(|config| config.name.is_custom() && !config.subscription_ids.is_empty())
+            .map(|config| config.name.as_str().to_owned())
+            .collect();
+        custom.sort_unstable();
+        ids.extend(custom.iter().map(|id| format!("anthropic/{id}")));
+        ids.extend(custom);
+    }
+    let data: Vec<serde_json::Value> = ids.iter()
         .map(|id| {
             json!({
                 // Anthropic 字段
@@ -834,17 +937,22 @@ pub async fn models() -> Response {
         })
         .collect();
 
-    Json(json!({
+    let mut response = Json(json!({
         // OpenAI list wrapper (extra: allow → Anthropic SDK 忽略)
         "object": "list",
         // 通用字段
         "data": data,
         // Anthropic page wrapper
         "has_more": false,
-        "first_id": MODEL_IDS.first(),
-        "last_id": MODEL_IDS.last(),
+        "first_id": ids.first(),
+        "last_id": ids.last(),
     }))
-    .into_response()
+    .into_response();
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 #[cfg(test)]

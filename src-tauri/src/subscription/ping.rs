@@ -270,6 +270,7 @@ pub async fn probe_subscription(
             let extras = CodexExtras {
                 reasoning_effort: resolve_reasoning_effort(&body, forced_effort.as_deref(), default_effort.as_deref()),
                 expose_reasoning: expose,
+                prompt_cache_key: None,
             };
             let res = dispatch_oauth_attempt(
                 &state.probe_client,
@@ -284,6 +285,8 @@ pub async fn probe_subscription(
                 HeaderMap::new(),
                 row.resolved_required_headers(),
                 extras,
+                &mut crate::proxy::header_log::UpstreamHeaderCapture::default(), // 探测不写请求日志
+                false,
             )
             .await;
             dispatch_result_to_probe(res)
@@ -302,6 +305,8 @@ pub async fn probe_subscription(
                 Vec::new(),
                 HeaderMap::new(),
                 row.resolved_required_headers(),
+                &mut crate::proxy::header_log::UpstreamHeaderCapture::default(), // 探测不写请求日志
+                false,
             )
             .await;
             dispatch_result_to_probe(res)
@@ -326,6 +331,9 @@ pub async fn probe_subscription(
                 HeaderMap::new(),
                 row.resolved_required_headers(),
                 extras,
+                &mut crate::proxy::header_log::UpstreamHeaderCapture::default(), // 探测不写请求日志
+                false,
+                "",
             )
             .await;
             dispatch_result_to_probe(res)
@@ -352,6 +360,9 @@ pub async fn probe_subscription(
                 extras,
                 Uuid::new_v4(),
                 None,
+                &mut crate::proxy::header_log::UpstreamHeaderCapture::default(), // 探测不写请求日志
+                false,
+                "",
             )
             .await;
             dispatch_result_to_probe(res)
@@ -365,6 +376,7 @@ pub async fn probe_subscription(
                 expose_reasoning: expose,
                 // 与 pipeline 真实 dispatch 同一方言判定 (探测必须复用真实 dispatch 行为)
                 dialect: detect_responses_dialect(&row.messages_url(), model),
+                prompt_cache_key: None,
             };
             let res = dispatch_openai_responses_attempt(
                 &state.probe_client,
@@ -378,6 +390,8 @@ pub async fn probe_subscription(
                 HeaderMap::new(),
                 row.resolved_required_headers(),
                 extras,
+                &mut crate::proxy::header_log::UpstreamHeaderCapture::default(), // 探测不写请求日志
+                false,
             )
             .await;
             dispatch_result_to_probe(res)
@@ -402,6 +416,8 @@ pub async fn probe_subscription(
                 HeaderMap::new(),
                 row.resolved_required_headers(),
                 extras,
+                &mut crate::proxy::header_log::UpstreamHeaderCapture::default(), // 探测不写请求日志
+                false,
             )
             .await;
             dispatch_result_to_probe(res)
@@ -489,20 +505,24 @@ pub fn pick_test_model_at(
         .map(|m| (m, None))
 }
 
-/// 与 [`pick_test_model_at`] 同款, 但当四槽和 example_models 都空时退到能力池 (llm)。
-/// 给 pool 分组的订阅在没有经典槽位配置时也能探测连通性。
-pub async fn pick_test_model_with_pool_fallback(
+/// Prefer the established slot probe, then an explicit route target over a provider example.
+pub async fn pick_bound_test_model_at(
     state: &AppState,
     row: &SubscriptionRow,
+    at: WallClock,
 ) -> Option<(String, Option<SubscriptionSlot>)> {
-    let at = WallClock::now();
-    if let Some(m) = pick_test_model_at(row, at) {
-        return Some(m);
+    let baseline = pick_test_model_at(row, at);
+    if matches!(baseline, Some((_, Some(_))))
+        || row.endpoint_protocol == crate::provider::model::EndpointProtocol::Systemone
+    {
+        return baseline;
     }
-    match crate::subscription::store::list_pool_models(&state.db, row.id, "llm").await {
-        Ok(models) if !models.is_empty() => Some((models[0].0.clone(), None)),
-        _ => None,
-    }
+    let routes = state.virtual_models.read().await;
+    routes.values()
+        .filter_map(|route| route.first_upstream_for(&row.id).map(|model| (route.name.as_str(), model)))
+        .min_by_key(|(name, _)| *name)
+        .map(|(_, model)| (model.to_owned(), None))
+        .or(baseline)
 }
 
 #[cfg(test)]

@@ -69,7 +69,6 @@ export const VM_META: Record<VirtualModelName, VmMeta> = {
     purposeEnKey: "vm.jev.purposeEn",
     labelKey: "vm.jev.label",
   },
-  // 魔改: 5 个能力池虚拟模型
   "model-vision": {
     purposeKey: "vm.vision.purpose",
     purposeEnKey: "vm.vision.purposeEn",
@@ -105,7 +104,6 @@ const SLOT_BY_VM: Record<VirtualModelName, SubscriptionSlot | null> = {
   "model-haiku": "haiku",
   "model-fallback": null,
   "model-jev": null,
-  // 魔改: pool 模型不绑槽位, 直接走能力匹配
   "model-vision": null,
   "model-llm": null,
   "model-multimodal": null,

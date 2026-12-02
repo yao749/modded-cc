@@ -1,420 +1,156 @@
-import { useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { useNavigate } from "react-router";
-import { ArrowRight, Check, Copy, Lock } from "lucide-react";
-import { runtime } from "@/runtime";
-import { api } from "@/api/tauri";
-import { RouteFlowDiagram } from "@/components/RouteFlowDiagram";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Pause, Play } from "lucide-react";
 import { ClientAccessSection } from "@/components/ClientAccessSection";
-import { ProviderLogo } from "@/components/ProviderLogo";
-import { useProxyStatus, useSettings } from "@/hooks/useSettings";
-import { useSubscriptions } from "@/hooks/useSubscriptions";
-import { useVirtualModels } from "@/hooks/useVirtualModels";
-import { isAnthropicPassthrough } from "@/lib/authTypes";
-import { slotNow, slotNowText } from "@/lib/slotNow";
-import { useHostClock } from "@/hooks/useHostClock";
-import { MODE_LABEL_KEY, ALL_VM_ORDER, jevModelOf, vmNameToSlot } from "@/lib/virtualModels";
-import { useT } from "@/i18n";
-import { API_ROUTES, CLIENT_ALIASES, groupPoolSubs } from "@/lib/liveRouting";
+import { ClassicLiveRoutingPage } from "@/routes/LiveRoutingClassic";
+import { LiveSessionSection } from "@/components/LiveSessionSection";
+import { LiveKpis } from "@/components/live/LiveKpis";
+import { LiveFlowGraph } from "@/components/live/LiveFlowGraph";
+import { LiveEventFeed } from "@/components/live/LiveEventFeed";
+import { LiveTokenCard } from "@/components/live/LiveTokenCard";
+import { LiveSubscriptionLoad } from "@/components/live/LiveSubscriptionLoad";
+import { useLiveTopology } from "@/components/live/useLiveTopology";
+import "@/components/live/live-routing.css";
+import { useLiveTraffic, type InflightAttempt } from "@/hooks/useLiveTraffic";
 import { useTheme } from "@/hooks/useTheme";
+import { useT } from "@/i18n";
+import { inWindow } from "@/lib/liveStats";
 import { isPlainBased } from "@/themes";
-import { ClassicLiveRoutingPage } from "./LiveRoutingClassic";
-import { CAPABILITY_VIRTUAL_MODEL } from "@/types";
-import type { CapabilityCategory, ModelPoolEntry, SubscriptionDto, VirtualModelDto } from "@/types";
+import type { LiveRequest } from "@/types";
 
-/** 实时路由页按画风整页切换: 经典 / Win2000 = 通栏布局 (LiveRoutingClassic), 手绘 = 卡片 + 速写路由图 */
-export function LiveRoutingPage() {
-  const { art } = useTheme();
-  return isPlainBased(art) ? <ClassicLiveRoutingPage /> : <SketchLiveRoutingPage />;
+const WINDOWS = [5, 15, 60] as const;
+type WindowMin = (typeof WINDOWS)[number];
+
+/** 1 秒一跳的时钟: 时间窗随时间滑动、冷却倒计时要走, 没有新事件也得重算 */
+function useNow(paused: boolean) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (paused) return;
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [paused]);
+  return now;
 }
 
-function SketchLiveRoutingPage() {
+const VIEW_KEY = "cc-router-live-view";
+
+/**
+ * 实时路由页入口: 新版 (live/*) 与本地魔改的经典版共用路由, 顶部按钮切换。
+ * 经典版包含「客户端接入」卡片与经典路由图, 新版也补上了同一张接入卡。
+ */
+export function LiveRoutingPage() {
   const { t } = useT();
+  const [classicView, setClassicView] = useState(
+    () => typeof localStorage !== "undefined" && localStorage.getItem(VIEW_KEY) === "classic",
+  );
+  const toggle = () => {
+    const next = !classicView;
+    setClassicView(next);
+    try {
+      localStorage.setItem(VIEW_KEY, next ? "classic" : "new");
+    } catch {
+      // private mode 下 localStorage 可能不可用, 忽略即可
+    }
+  };
+  if (classicView) {
+    return (
+      <div className="page-flow">
+        <div className="page-actions">
+          <div />
+          <button type="button" className="btn sm" onClick={toggle}>
+            {t("live.view.new")}
+          </button>
+        </div>
+        <ClassicLiveRoutingPage />
+      </div>
+    );
+  }
+  return <NewLiveRouting onSwitchClassic={toggle} />;
+}
+
+function NewLiveRouting({ onSwitchClassic }: { onSwitchClassic: () => void }) {
+  const { t } = useT();
+  const { art } = useTheme();
+  const live = useLiveTraffic();
+  const [windowMin, setWindowMin] = useState<WindowMin>(15);
+  const [paused, setPaused] = useState(false);
+  const now = useNow(paused);
+
+  // 暂停 = 冻结画面: 记下暂停那一刻的数据, 新事件照常进 store, 只累计条数
+  const frozen = useRef<{ records: LiveRequest[]; inflight: InflightAttempt[]; version: number; at: number } | null>(null);
+  if (paused && !frozen.current) {
+    frozen.current = { records: [...live.records], inflight: [...live.inflight.values()], version: live.version, at: now };
+  }
+  if (!paused) frozen.current = null;
+  const records = frozen.current?.records ?? live.records;
+  const inflight = useMemo(
+    () => frozen.current?.inflight ?? [...live.inflight.values()],
+    [live.version, paused],
+  );
+  const viewNow = frozen.current?.at ?? now;
+  const queued = paused ? live.records.length - (frozen.current?.records.length ?? 0) : 0;
+
+  const windowMs = windowMin * 60_000;
+  const rows = useMemo(() => inWindow(records, viewNow, windowMs), [records, viewNow, windowMs, live.version]);
+  const topo = useLiveTopology(rows, inflight);
+
+  const windowLabel = t(`live.window.${windowMin}`);
+  const coolingCount = topo.subs.filter((s) => s.cooling).length;
+
   return (
-    <div className="lr-page">
+    <div className="lv-page">
       <div className="page-actions">
         <div className="page-header" style={{ marginBottom: 0 }}>
           <h1>{t("liveRouting.title")}</h1>
-          <div className="subtitle">{t("liveRouting.subtitle")}</div>
-        </div>
-        {/* 手写批注: 指向下方路由图里流动的连线 */}
-        <div className="hand-note" aria-hidden="true">
-          <span>{t("liveRouting.handNote")}</span>
-          <svg viewBox="0 0 40 40" width="32" height="32">
-            <path d="M6 6 C 22 6, 32 14, 30 32 M23 26 L30 33 L36 25" />
-          </svg>
-        </div>
-      </div>
-      <RouteFlowDiagram />
-      <ClientAccessSection variant="sketch" />
-      <AccessSection />
-      <MappingSection />
-    </div>
-  );
-}
-
-/* ============================================================
- * 接入信息 + API 入口 (并排两张卡片)
- * ============================================================ */
-
-function AccessSection() {
-  const { t } = useT();
-  const navigate = useNavigate();
-  const proxy = useProxyStatus();
-  const settings = useSettings();
-
-  const host = proxy.data?.listen_all ? "0.0.0.0" : "127.0.0.1";
-  const baseUrl = proxy.data?.base_url ?? "";
-  // base_url 由后端 AppState::local_base_url 决定, 优先直接用它;
-  // 另一种协议(双开时的那条)后端没给, 才按真实端口拼。
-  const httpUrl = baseUrl.startsWith("http://")
-    ? baseUrl
-    : proxy.data?.http_port
-      ? `http://${host}:${proxy.data.http_port}`
-      : null;
-  const httpsUrl = baseUrl.startsWith("https://")
-    ? baseUrl
-    : proxy.data?.https_port
-      ? `https://${host}:${proxy.data.https_port}`
-      : null;
-
-  const authEnabled = settings.data?.auth_enabled ?? true;
-  const token = settings.data?.auth_token ?? "";
-
-  return (
-    <div className="lr-grid">
-      <section className="card">
-        <div className="card-head">
-          <span className="card-title">{t("liveRouting.access.title")}</span>
-        </div>
-        <div className="card-body access-fields">
-          {httpUrl && (
-            <CopyField label={t("liveRouting.access.httpUrl")} value={httpUrl} />
-          )}
-          {httpsUrl && (
-            <CopyField
-              label={t("liveRouting.access.httpsUrl")}
-              value={httpsUrl}
-              hint={t("liveRouting.access.httpsHint")}
-            />
-          )}
-          <CopyField
-            label={t("liveRouting.access.token")}
-            value={authEnabled ? token : t("liveRouting.access.authOff")}
-            hint={authEnabled ? t("liveRouting.access.tokenHint") : undefined}
-            copyable={authEnabled}
-          />
-          <div className="access-pair">
-            <div>
-              <div className="access-label">{t("liveRouting.access.bind")}</div>
-              <div className="access-value">
-                {proxy.data?.listen_all
-                  ? t("liveRouting.access.bindAll")
-                  : t("liveRouting.access.bindLocal")}
-              </div>
-            </div>
-            <div>
-              <div className="access-label">{t("liveRouting.access.cors")}</div>
-              <div className="access-value">{settings.data?.cors_allow_origin ?? "*"}</div>
-            </div>
+          <div className="subtitle">
+            {t("live.subtitle", {
+              window: windowLabel,
+              clients: topo.clients.length,
+              subs: new Set(rows.map((r) => r.subscription_id)).size,
+              cooling: coolingCount,
+            })}
           </div>
         </div>
-      </section>
-
-      <section className="card alt">
-        <div className="card-head">
-          <span className="card-title">{t("liveRouting.api.title")}</span>
-          <span className="hand api-note">{t("liveRouting.api.dualProtocol")}</span>
-        </div>
-        <div className="card-body lr-api">
-          <div>
-            {API_ROUTES.map((r) => (
-              <div className="api-row" key={r.path}>
-                <span className={`api-method ${r.method.toLowerCase()}`}>{r.method}</span>
-                <span className="api-path">{r.path}</span>
-                <span className="api-desc">{t(r.descKey)}</span>
-              </div>
+        <div className="lv-actions">
+          <span className={"lv-live-tag" + (paused ? " paused" : "")}>
+            <span className="lv-live-dot" />
+            {paused ? t("live.paused") : t("live.live")}
+            {queued > 0 && <span className="lv-queued">+{queued}</span>}
+          </span>
+          <div className="range-tabs" role="tablist" aria-label={t("live.windowLabel")}>
+            {WINDOWS.map((w) => (
+              <button
+                key={w}
+                type="button"
+                role="tab"
+                aria-selected={windowMin === w}
+                className={"range-tab" + (windowMin === w ? " active" : "")}
+                onClick={() => setWindowMin(w)}
+              >
+                {t(`live.window.${w}`)}
+              </button>
             ))}
           </div>
-          <div className="readonly-note">
-          <Lock size={15} />
-          <span style={{ flex: 1 }}>{t("liveRouting.readonly.notice")}</span>
-            <button className="btn-dark" type="button" onClick={() => navigate("/settings?tab=proxy")}>
-              {t("liveRouting.readonly.goSettings")} <ArrowRight size={12} />
-            </button>
-          </div>
-        </div>
-      </section>
-    </div>
-  );
-}
-
-function CopyField({
-  label,
-  value,
-  hint,
-  copyable = true,
-}: {
-  label: string;
-  value: string;
-  hint?: string;
-  copyable?: boolean;
-}) {
-  const { t } = useT();
-  const [copied, setCopied] = useState(false);
-
-  async function copy() {
-    try {
-      await runtime.copyText(value);
-    } catch {
-      /* ignore */
-    }
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-  }
-
-  return (
-    <div>
-      <div className="access-label">{label}</div>
-      <div className="access-row">
-        <div className="access-value" title={value}>
-          {value}
-        </div>
-        {copyable && (
-          <button className="btn sm access-copy" type="button" onClick={copy}>
-            {copied ? (
-              <>
-                <Check size={12} /> {t("copyable.copied")}
-              </>
-            ) : (
-              <>
-                <Copy size={12} /> {t("copyable.copy")}
-              </>
-            )}
+          <button type="button" className="btn sm" onClick={() => setPaused((p) => !p)} title={t("live.pauseHint")}>
+            {paused ? <Play size={13} /> : <Pause size={13} />}
+            {paused ? t("live.resume") : t("live.pause")}
           </button>
-        )}
+          <button type="button" className="btn sm" onClick={onSwitchClassic}>
+            {t("live.view.classic")}
+          </button>
+        </div>
       </div>
-      {hint && <div className="access-hint">{hint}</div>}
+
+      <section className="card lv-hero">
+        <LiveKpis rows={rows} records={records} inflight={inflight} now={viewNow} windowMs={windowMs} />
+        <LiveFlowGraph topo={topo} rows={rows} inflight={inflight} now={viewNow} paused={paused} />
+      </section>
+
+      <LiveEventFeed rows={rows} now={viewNow} paused={paused} />
+      <LiveTokenCard rows={rows} now={viewNow} windowMs={windowMs} windowLabel={windowLabel} />
+      <LiveSubscriptionLoad topo={topo} rows={rows} now={viewNow} windowMs={windowMs} />
+
+      <ClientAccessSection variant={isPlainBased(art) ? "classic" : "sketch"} />
+      <LiveSessionSection variant={isPlainBased(art) ? "classic" : "sketch"} />
     </div>
-  );
-}
-
-/* ============================================================
- * 虚拟模型映射 (传入名 → 虚拟模型 → 真实模型)
- * 三列同高严格逐行对齐 —— 行高与箭头格同为 40px, 箭头列用 padding-top 避开标题行。
- * ============================================================ */
-
-function MappingSection() {
-  const { t } = useT();
-  const clock = useHostClock();
-  const navigate = useNavigate();
-  const vms = useVirtualModels();
-  const subs = useSubscriptions();
-
-  const pools = useQuery({
-    queryKey: ["model-pools"] as const,
-    queryFn: () => api.listModelPools(),
-  });
-
-  const subsMap = useMemo(() => {
-    const m = new Map<string, SubscriptionDto>();
-    subs.data?.forEach((s) => m.set(s.id, s));
-    return m;
-  }, [subs.data]);
-
-  const orderedNames = ALL_VM_ORDER;
-  const rows = useMemo<VirtualModelDto[]>(
-    () =>
-      orderedNames.map((name) => vms.data?.find((v) => v.name === name)).filter(
-        (v): v is VirtualModelDto => v !== undefined,
-      ),
-    [vms.data, orderedNames],
-  );
-
-  // 池条目按 capability 分桶 (真实模型列用), 桶内按 priority 升序
-  const poolByCap = useMemo(() => {
-    const m = new Map<CapabilityCategory, ModelPoolEntry[]>();
-    for (const e of pools.data ?? []) {
-      const arr = m.get(e.capability) ?? [];
-      arr.push(e);
-      m.set(e.capability, arr);
-    }
-    for (const arr of m.values()) arr.sort((a, b) => a.priority - b.priority);
-    return m;
-  }, [pools.data]);
-
-  return (
-    <section className="card alt">
-      <div className="card-head">
-        <span className="card-title">{t("liveRouting.map.title")}</span>
-        <button className="btn sm" type="button" onClick={() => navigate("/virtual-models")}>
-          {t("liveRouting.map.goConfigure")} <ArrowRight size={12} />
-        </button>
-      </div>
-      <div className="card-body">
-
-      <div className="vm-map">
-        {/* 左: 客户端可填的模型名 */}
-        <div className="vm-map-col client">
-          <div className="vm-map-head">
-            <span className="vm-map-num">1</span>
-            <span>{t("liveRouting.map.colClient")}</span>
-          </div>
-          {rows.map((vm) => (
-            <div
-              className={vm.name === "model-fallback" ? "vm-map-row fallback" : "vm-map-row"}
-              key={vm.name}
-            >
-              {vm.name === "model-fallback" ? (
-                <span className="vm-map-note">{t("liveRouting.map.fallbackLeft")}</span>
-              ) : (
-                <>
-                  {capabilityOf(vm.name) && (
-                    <span className="vm-chip pool">{t("liveRouting.map.poolTag")}</span>
-                  )}
-                  {CLIENT_ALIASES[vm.name].map((alias, i) => (
-                    <span className={i === 0 ? "vm-chip primary" : "vm-chip"} key={alias}>
-                      {alias}
-                    </span>
-                  ))}
-                </>
-              )}
-            </div>
-          ))}
-        </div>
-
-        <ArrowColumn rows={rows} />
-
-        {/* 中: cc-router 内部虚拟模型 */}
-        <div className="vm-map-col router">
-          <div className="vm-map-head">
-            <span className="vm-map-num">2</span>
-            <span>{t("liveRouting.map.colVirtual")}</span>
-          </div>
-          {rows.map((vm) => (
-            <div
-              className={vm.name === "model-fallback" ? "vm-map-row fallback" : "vm-map-row"}
-              key={vm.name}
-            >
-              <span className="vm-pill">{vm.name}</span>
-            </div>
-          ))}
-        </div>
-
-        <ArrowColumn rows={rows} />
-
-        {/* 右: 真实模型 (读自「虚拟模型」页的绑定) */}
-        <div className="vm-map-col real">
-          <div className="vm-map-head">
-            <span className="vm-map-num">3</span>
-            <span>{t("liveRouting.map.colReal")}</span>
-          </div>
-          {rows.map((vm) => {
-            const slot = vmNameToSlot(vm.name);
-            const cap = capabilityOf(vm.name);
-            const poolEntries = cap ? (poolByCap.get(cap) ?? []) : [];
-            return (
-              <div
-                className={vm.name === "model-fallback" ? "vm-map-row fallback" : "vm-map-row"}
-                key={vm.name}
-              >
-                {cap ? (
-                  // 池能力行: 真实模型 = model_pool 里该能力的模型链 (priority 升序)
-                  poolEntries.length === 0 ? (
-                    <span className="vm-map-note" style={{ color: "var(--ink-4)" }}>
-                      {t("routeFlow.notBound")}
-                    </span>
-                  ) : (
-                    <>
-                      {groupPoolSubs(poolEntries, subsMap).map((g) => (
-                        <span
-                          className={`vm-real pool-icon${g.healthy ? "" : " err"}${g.enabled ? "" : " off"}`}
-                          key={g.sid}
-                          data-models={g.models.join(" · ")}
-                          title={g.sub?.display_name ?? g.sid}
-                        >
-                          <ProviderLogo iconId={g.sub?.provider_icon} size={15} iconSize={10} />
-                        </span>
-                      ))}
-                      <span className="vm-mode">{t(MODE_LABEL_KEY[vm.mode])}</span>
-                    </>
-                  )
-                ) : vm.subscription_ids.length === 0 ? (
-                  <span className="vm-map-note" style={{ color: "var(--ink-4)" }}>
-                    {t("routeFlow.notBound")}
-                  </span>
-                ) : (
-                  <>
-                    {vm.subscription_ids.map((sid) => {
-                      const sub = subsMap.get(sid);
-                      if (!sub) return null;
-                      // fallback 行三态: 兜底槽值 / 透传 / 翻译类未配槽会被跳过
-                      const fallbackModel = sub.model_slots.fallback?.trim() ?? "";
-                      // 四槽位显示宿主机此刻的生效模型 (分时段规则)
-                      const slotView = slot !== null ? slotNow(sub, slot, clock) : null;
-                      const real =
-                        vm.name === "model-jev"
-                          ? jevModelOf(sub) ?? t("sortableSub.passthrough")
-                          : slot === null
-                          ? fallbackModel ||
-                            (isAnthropicPassthrough(sub.auth_type)
-                              ? t("sortableSub.passthrough")
-                              : t("sortableSub.fallbackSkipped"))
-                          : slotView
-                          ? slotNowText(slotView, t)
-                          : "";
-                      return (
-                        <span
-                          className={`vm-real${sub.state === "healthy" ? "" : " err"}${slotView && slotView.model === null ? " off" : ""}`}
-                          key={sid}
-                          title={`${sub.display_name} · ${real}`}
-                        >
-                          <ProviderLogo iconId={sub.provider_icon} size={15} iconSize={10} />
-                          {real}
-                          {slotView?.scheduled && <span className="slot-now-mark">{t("schedule.now.scheduled")}</span>}
-                        </span>
-                      );
-                    })}
-                    <span className="vm-mode">{t(MODE_LABEL_KEY[vm.mode])}</span>
-                  </>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      </div>
-
-      <div className="vm-map-foot">
-        <span>{t("liveRouting.map.note.wildcard")}</span>
-        <span>{t("liveRouting.map.note.prefix")}</span>
-        <span>{t("liveRouting.map.note.source")}</span>
-      </div>
-      </div>
-    </section>
-  );
-}
-
-/** 手画箭头列; 兜底行用虚线箭头, 与该行的虚线分隔呼应。两种笔迹交替, 免得像盖章 */
-function ArrowColumn({ rows }: { rows: VirtualModelDto[] }) {
-  return (
-    <div className="vm-map-arrows" aria-hidden>
-      {rows.map((vm, i) => (
-        <svg key={vm.name} viewBox="0 0 34 40" width="34" height="40">
-          <path
-            className={vm.name === "model-fallback" ? "fallback" : undefined}
-            d={i % 2 === 0 ? "M3 21 C 10 19, 20 23, 29 20 M23 15.5 L30 20 L23.5 25" : "M3 20 C 10 22, 20 18, 29 20 M23 15.5 L30 20 L23.5 25"}
-          />
-        </svg>
-      ))}
-    </div>
-  );
-}
-
-/** 池能力 VM 名 → capability; 四槽 / fallback / jev 返回 null。 */
-function capabilityOf(name: string): CapabilityCategory | null {
-  return (
-    (Object.keys(CAPABILITY_VIRTUAL_MODEL) as CapabilityCategory[]).find(
-      (c) => CAPABILITY_VIRTUAL_MODEL[c] === name,
-    ) ?? null
   );
 }

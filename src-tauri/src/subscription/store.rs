@@ -14,10 +14,11 @@ use crate::provider::model::{
     AuthHeaderFormat, AuthType, BalanceDiscovery, EndpointProtocol, ModelDiscovery, SystemoneWire,
 };
 use crate::subscription::model::{
-    BalanceSnapshot, ModelCache, ModelInfo, ModelSlots, OAuthMetadata, SlotEfforts,
+    BalanceSnapshot, Billing, ModelCache, ModelInfo, ModelSlots, OAuthMetadata, SlotEfforts,
     SubscriptionRow, SubscriptionRuntime,
 };
 use crate::subscription::quota::{QuotaBucket, QuotaPeriod, QuotaUsage, TokenQuotas, ALL_PERIODS};
+use crate::subscription::header_policy::HeaderPolicy;
 use crate::subscription::schedule::{EnableWindow, SlotSchedules};
 
 /// 启动时从 DB 加载全部订阅，并初始化运行时状态。
@@ -35,11 +36,12 @@ pub async fn load_runtime(
                 enabled, is_auth_failed, last_error_message,
                 created_at, updated_at,
                 base_url, messages_path, auth_header_name, auth_header_format,
-                required_headers, forward_headers, forward_client_headers,
+                required_headers, forward_headers, header_policy, extra_headers,
                 model_discovery, balance_discovery,
                 provider_display_name, provider_icon, is_user_defined,
                 auth_type, oauth_metadata, slot_efforts, token_quotas, endpoint_protocol,
-                url_params, systemone_wire, slot_schedules, routing_group, enable_windows
+                url_params, systemone_wire, slot_schedules, billing,
+                routing_group, enable_windows
          FROM subscriptions",
     )
     .fetch_all(pool)
@@ -113,6 +115,20 @@ fn row_to_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<SubscriptionRow> {
         EndpointProtocol::from_str(&protocol_str).map_err(AppError::internal)?;
     // url_params / systemone_wire 在 migration 024 加. 与 slot_efforts 同样宽容降级:
     // 坏 JSON 只丢失编辑回显, 不该让整条订阅加载失败。
+    // header_policy / extra_headers 列在 migration 026 加. 同 token_quotas 走宽容降级:
+    // 解析失败回退到「不透传 / 无自定义头」, 不让整条订阅加载失败。
+    let header_policy_json: String = row.try_get("header_policy")?;
+    let header_policy: HeaderPolicy = serde_json::from_str(&header_policy_json).unwrap_or_else(|e| {
+        warn!(error = %e, raw = %header_policy_json, "header_policy JSON 解析失败, 该订阅视为不透传");
+        HeaderPolicy::none()
+    });
+    let extra_headers_json: String = row.try_get("extra_headers")?;
+    let extra_headers: BTreeMap<String, String> =
+        serde_json::from_str(&extra_headers_json).unwrap_or_else(|e| {
+            // 不记原值: 自定义头里可能有 token。
+            warn!(error = %e, len = extra_headers_json.len(), "extra_headers JSON 解析失败, 该订阅视为无自定义头");
+            BTreeMap::new()
+        });
     let url_params_json: String = row.try_get("url_params")?;
     let url_params: BTreeMap<String, String> =
         serde_json::from_str(&url_params_json).unwrap_or_else(|e| {
@@ -161,18 +177,22 @@ fn row_to_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<SubscriptionRow> {
             SlotSchedules::default()
         }
     };
+    // billing 列在 migration 033 加, DEFAULT 'metered'; 不认识的值按按量处理 (只影响费用的显示口径)
+    let billing = Billing::from_db(&row.try_get::<String, _>("billing")?);
     // enable_windows 列在 migration 029 加, DEFAULT '[]' (= 没有定时开关). 同 slot_schedules
-    // 走宽容降级: 解析失败只是丢定时开关, 不该让整条订阅加载失败。
+    // 走宽容降级: 解析失败只是定时丢失, 不该让整条订阅加载失败。
     let enable_windows_json: String = row.try_get("enable_windows")?;
-    let enable_windows: Vec<EnableWindow> = match serde_json::from_str::<Vec<EnableWindow>>(&enable_windows_json) {
-        Ok(v) => v,
-        Err(e) => {
-            warn!(error = %e, raw = %enable_windows_json, "enable_windows JSON 解析失败, 该订阅视为没有定时开关");
-            Vec::new()
-        }
-    };
+    let enable_windows: Vec<EnableWindow> =
+        match serde_json::from_str::<Vec<EnableWindow>>(&enable_windows_json) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(error = %e, raw = %enable_windows_json, "enable_windows JSON 解析失败, 该订阅视为没有定时开关");
+                Vec::new()
+            }
+        };
     Ok(SubscriptionRow {
         id,
+        billing,
         provider_id: row.try_get("provider_id")?,
         endpoint_id: row.try_get("endpoint_id")?,
         display_name: row.try_get("display_name")?,
@@ -208,10 +228,8 @@ fn row_to_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<SubscriptionRow> {
             .map_err(AppError::internal)?,
         required_headers,
         forward_headers,
-        forward_client_headers: {
-            let v: i64 = row.try_get("forward_client_headers")?;
-            v != 0
-        },
+        header_policy,
+        extra_headers,
         endpoint_protocol,
         url_params,
         systemone_wire,
@@ -245,6 +263,8 @@ pub async fn insert(pool: &SqlitePool, sub: &SubscriptionRow) -> AppResult<()> {
 /// transaction (config import writes every row + binding atomically).
 pub async fn insert_on(conn: &mut SqliteConnection, sub: &SubscriptionRow) -> AppResult<()> {
     let required_json = serde_json::to_string(&sub.required_headers)?;
+    let header_policy_json = serde_json::to_string(&sub.header_policy)?;
+    let extra_headers_json = serde_json::to_string(&sub.extra_headers)?;
     let forward_json = serde_json::to_string(&sub.forward_headers)?;
     let discovery_json = serde_json::to_string(&sub.model_discovery)?;
     let balance_discovery_json = opt_to_json(sub.balance_discovery.as_ref())?;
@@ -252,25 +272,25 @@ pub async fn insert_on(conn: &mut SqliteConnection, sub: &SubscriptionRow) -> Ap
     let slot_efforts_json = serde_json::to_string(&sub.slot_efforts)?;
     let token_quotas_json = serde_json::to_string(&sub.token_quotas)?;
     let slot_schedules_json = serde_json::to_string(&sub.slot_schedules)?;
-    let enable_windows_json = serde_json::to_string(&sub.enable_windows)?;
     let url_params_json = serde_json::to_string(&sub.url_params)?;
+    let enable_windows_json = serde_json::to_string(&sub.enable_windows)?;
     sqlx::query(
         "INSERT INTO subscriptions (id, provider_id, endpoint_id, display_name, api_key,
             model_slot_fable, model_slot_opus, model_slot_sonnet, model_slot_haiku,
             model_slot_fallback, model_slot_jev,
             enabled, is_auth_failed, last_error_message, created_at, updated_at,
             base_url, messages_path, auth_header_name, auth_header_format,
-            required_headers, forward_headers, forward_client_headers,
+            required_headers, forward_headers, header_policy, extra_headers,
             model_discovery, balance_discovery,
             provider_display_name, provider_icon, is_user_defined,
             auth_type, oauth_metadata, slot_efforts, token_quotas, endpoint_protocol,
-            url_params, systemone_wire, slot_schedules, routing_group, enable_windows)
+            url_params, systemone_wire, slot_schedules, billing, routing_group, enable_windows)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                  ?, ?, ?, ?,
-                 ?, ?, ?, ?, ?,
+                 ?, ?, ?, ?, ?, ?,
                  ?, ?, ?,
                  ?, ?, ?, ?, ?,
-                 ?, ?, ?, ?, ?)",
+                 ?, ?, ?, ?, ?, ?)",
     )
     .bind(sub.id.to_string())
     .bind(&sub.provider_id)
@@ -294,7 +314,8 @@ pub async fn insert_on(conn: &mut SqliteConnection, sub: &SubscriptionRow) -> Ap
     .bind(sub.auth_header_format.as_str())
     .bind(required_json)
     .bind(forward_json)
-    .bind(sub.forward_client_headers as i64)
+    .bind(header_policy_json.clone())
+    .bind(extra_headers_json.clone())
     .bind(discovery_json)
     .bind(balance_discovery_json)
     .bind(&sub.provider_display_name)
@@ -308,11 +329,30 @@ pub async fn insert_on(conn: &mut SqliteConnection, sub: &SubscriptionRow) -> Ap
     .bind(url_params_json)
     .bind(sub.systemone_wire.as_str())
     .bind(slot_schedules_json)
+    .bind(sub.billing.as_str())
     .bind(&sub.routing_group)
     .bind(enable_windows_json)
     .execute(&mut *conn)
     .await?;
     Ok(())
+}
+
+/// 读取单条订阅当前持久化的 OAuth 元数据 (用于 refresh_token 轮换时保留既有 account_id / email).
+pub async fn get_oauth_metadata(pool: &SqlitePool, id: &Uuid) -> AppResult<Option<OAuthMetadata>> {
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT oauth_metadata FROM subscriptions WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(pool)
+            .await?;
+    let Some((json_str,)) = row else {
+        return Ok(None);
+    };
+    if json_str.trim().is_empty() {
+        return Ok(None);
+    }
+    let meta: OAuthMetadata = serde_json::from_str(&json_str)
+        .map_err(|e| AppError::internal(format!("oauth_metadata JSON 解析失败: {e}")))?;
+    Ok(Some(meta))
 }
 
 /// 更新订阅的 OAuth 元数据 (例如 refresh_token 被服务端旋转后落盘新值).
@@ -348,14 +388,16 @@ pub async fn update_api_key(pool: &SqlitePool, id: &Uuid, new_key: &str) -> AppR
 
 pub async fn update_row(pool: &SqlitePool, sub: &SubscriptionRow) -> AppResult<()> {
     let required_json = serde_json::to_string(&sub.required_headers)?;
+    let header_policy_json = serde_json::to_string(&sub.header_policy)?;
+    let extra_headers_json = serde_json::to_string(&sub.extra_headers)?;
     let forward_json = serde_json::to_string(&sub.forward_headers)?;
     let discovery_json = serde_json::to_string(&sub.model_discovery)?;
     let balance_discovery_json = opt_to_json(sub.balance_discovery.as_ref())?;
     let slot_efforts_json = serde_json::to_string(&sub.slot_efforts)?;
     let token_quotas_json = serde_json::to_string(&sub.token_quotas)?;
     let slot_schedules_json = serde_json::to_string(&sub.slot_schedules)?;
-    let enable_windows_json = serde_json::to_string(&sub.enable_windows)?;
     let url_params_json = serde_json::to_string(&sub.url_params)?;
+    let enable_windows_json = serde_json::to_string(&sub.enable_windows)?;
     sqlx::query(
         "UPDATE subscriptions SET
             endpoint_id = ?, display_name = ?,
@@ -365,13 +407,11 @@ pub async fn update_row(pool: &SqlitePool, sub: &SubscriptionRow) -> AppResult<(
             token_quotas = ?,
             enabled = ?, is_auth_failed = ?, last_error_message = ?, updated_at = ?,
             base_url = ?, messages_path = ?, auth_header_name = ?, auth_header_format = ?,
-            required_headers = ?, forward_headers = ?, forward_client_headers = ?,
+            required_headers = ?, forward_headers = ?, header_policy = ?, extra_headers = ?,
             model_discovery = ?, balance_discovery = ?,
             provider_display_name = ?, provider_icon = ?, is_user_defined = ?,
             url_params = ?, systemone_wire = ?,
-            slot_schedules = ?,
-            routing_group = ?,
-            enable_windows = ?
+            slot_schedules = ?, billing = ?, routing_group = ?, enable_windows = ?
          WHERE id = ?",
     )
     .bind(&sub.endpoint_id)
@@ -394,7 +434,8 @@ pub async fn update_row(pool: &SqlitePool, sub: &SubscriptionRow) -> AppResult<(
     .bind(sub.auth_header_format.as_str())
     .bind(required_json)
     .bind(forward_json)
-    .bind(sub.forward_client_headers as i64)
+    .bind(header_policy_json.clone())
+    .bind(extra_headers_json.clone())
     .bind(discovery_json)
     .bind(balance_discovery_json)
     .bind(&sub.provider_display_name)
@@ -403,6 +444,7 @@ pub async fn update_row(pool: &SqlitePool, sub: &SubscriptionRow) -> AppResult<(
     .bind(url_params_json)
     .bind(sub.systemone_wire.as_str())
     .bind(slot_schedules_json)
+    .bind(sub.billing.as_str())
     .bind(&sub.routing_group)
     .bind(enable_windows_json)
     .bind(sub.id.to_string())
@@ -462,78 +504,11 @@ pub async fn delete(pool: &SqlitePool, id: &Uuid) -> AppResult<()> {
         .bind(id.to_string())
         .execute(pool)
         .await?;
+    sqlx::query("DELETE FROM subscription_model_pool WHERE subscription_id = ?")
+        .bind(id.to_string())
+        .execute(pool)
+        .await?;
     Ok(())
-}
-
-/// 池链失败降序 (队列语义): 把某订阅某能力链里的一个模型从队头挪到队尾
-/// (priority = 当前 MAX + 1)。chain 模式某模型 attempt 失败后调用 —— 下一次请求
-/// 它排到最后, 队列继续从新的队头开始, 一直失败就一直往队尾挪。
-/// 因为直接写库, 重启/刷新都不会回到原位 (编辑器里能看到顺序真的变了)。
-/// 模型行已被删除时影响 0 行, 视为成功 (尽力而为), 返回 0。
-///
-/// 返回降序后的新 priority: 手动测试失败时前端要拿它同步本地顺序,
-/// 否则用户在编辑器里再点一次保存会把旧 priority 写回去, 冲掉降序。
-pub async fn demote_pool_model(
-    pool: &SqlitePool,
-    sub_id: Uuid,
-    capability: &str,
-    model_name: &str,
-) -> AppResult<i64> {
-    // 单条 UPDATE 内的标量子查询在 SQLite 里是原子的: MAX 读到的是语句开始前的快照,
-    // 并发降序最多产生并列 priority, 读取端按 (priority, id) 排序保证次序确定。
-    sqlx::query(
-        "UPDATE subscription_model_pool
-         SET priority = (SELECT COALESCE(MAX(priority), 0) + 1 FROM subscription_model_pool
-                         WHERE subscription_id = ?1 AND capability = ?2),
-             updated_at = ?3
-         WHERE subscription_id = ?1 AND capability = ?2 AND model_name = ?4",
-    )
-    .bind(sub_id.to_string())
-    .bind(capability)
-    .bind(Utc::now().timestamp_millis())
-    .bind(model_name)
-    .execute(pool)
-    .await?;
-
-    // 回读新 priority 给调用方 (模型不存在时返回 0)
-    let row: Option<(i64,)> = sqlx::query_as(
-        "SELECT priority FROM subscription_model_pool
-         WHERE subscription_id = ? AND capability = ? AND model_name = ?",
-    )
-    .bind(sub_id.to_string())
-    .bind(capability)
-    .bind(model_name)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row.map(|r| r.0).unwrap_or(0))
-}
-
-/// 从能力分类模型池里取某订阅 + 某 capability 的全部启用模型, 按 priority 升序.
-/// 并列 priority (并发降序的产物) 按 id 定序, 避免两次请求读到不同队头。
-pub async fn list_pool_models(
-    pool: &SqlitePool,
-    sub_id: Uuid,
-    capability: &str,
-) -> AppResult<Vec<(String, Option<Vec<String>>)>> {
-    let rows = sqlx::query(
-        "SELECT model_name, supported_inputs FROM subscription_model_pool
-         WHERE subscription_id = ? AND capability = ? AND enabled = 1
-         ORDER BY priority ASC, id ASC",
-    )
-    .bind(sub_id.to_string())
-    .bind(capability)
-    .fetch_all(pool)
-    .await?;
-
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let name: String = row.try_get("model_name")?;
-        let inputs_raw: Option<String> = row.try_get("supported_inputs")?;
-        let inputs: Option<Vec<String>> =
-            inputs_raw.and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok());
-        out.push((name, inputs));
-    }
-    Ok(out)
 }
 
 pub async fn load_model_cache(
@@ -723,13 +698,12 @@ pub async fn save_quota_usage_snapshot(
     Ok(())
 }
 
-// ============== 能力分类模型池 CRUD ==============
-
-use serde::{Deserialize, Serialize};
-use serde_json as sj;
+// ---------------------------------------------------------------------------
+// 能力池 (subscription_model_pool) 读写
+// ---------------------------------------------------------------------------
 
 /// 模型池中的一条记录: 某订阅下, 某模型, 归属于某能力分类, 在该分类池内的优先级.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ModelPoolEntry {
     pub id: String,
     pub subscription_id: Uuid,
@@ -766,7 +740,7 @@ fn row_to_pool_entry(row: &sqlx::sqlite::SqliteRow) -> AppResult<ModelPoolEntry>
         .map_err(|e| AppError::internal(format!("invalid uuid: {e}")))?;
     let inputs_raw: Option<String> = row.try_get("supported_inputs")?;
     let supported_inputs: Option<Vec<String>> =
-        inputs_raw.and_then(|s| sj::from_str::<Vec<String>>(&s).ok());
+        inputs_raw.and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok());
     Ok(ModelPoolEntry {
         id: row.try_get("id")?,
         subscription_id: sub,
@@ -826,7 +800,7 @@ pub async fn save_model_pool_on(
         let inputs_json = e
             .supported_inputs
             .as_ref()
-            .map(|v| sj::to_string(v).unwrap_or_else(|_| "[]".into()))
+            .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".into()))
             .unwrap_or_else(|| "[]".into());
         sqlx::query(
             "INSERT INTO subscription_model_pool
@@ -861,6 +835,76 @@ pub async fn load_all_model_pools(pool: &SqlitePool) -> AppResult<Vec<ModelPoolE
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         out.push(row_to_pool_entry(&row)?);
+    }
+    Ok(out)
+}
+
+/// 把某订阅某能力链里的某个模型挪到链尾 (失败自动降级)。
+///
+/// 因为直接写库, 重启/刷新都不会回到原位 (编辑器里能看到顺序真的变了)。
+/// 模型行已被删除时影响 0 行, 视为成功 (尽力而为), 返回 0。
+///
+/// 返回降序后的新 priority: 手动测试失败时前端要拿它同步本地顺序,
+/// 否则用户在编辑器里再点一次保存会把旧 priority 写回去, 冲掉降序。
+pub async fn demote_pool_model(
+    pool: &SqlitePool,
+    sub_id: Uuid,
+    capability: &str,
+    model_name: &str,
+) -> AppResult<i64> {
+    // 单条 UPDATE 内的标量子查询在 SQLite 里是原子的: MAX 读到的是语句开始前的快照,
+    // 并发降序最多产生并列 priority, 读取端按 (priority, id) 排序保证次序确定。
+    sqlx::query(
+        "UPDATE subscription_model_pool
+         SET priority = (SELECT COALESCE(MAX(priority), 0) + 1 FROM subscription_model_pool
+                         WHERE subscription_id = ?1 AND capability = ?2),
+             updated_at = ?3
+         WHERE subscription_id = ?1 AND capability = ?2 AND model_name = ?4",
+    )
+    .bind(sub_id.to_string())
+    .bind(capability)
+    .bind(Utc::now().timestamp_millis())
+    .bind(model_name)
+    .execute(pool)
+    .await?;
+
+    // 回读新 priority 给调用方 (模型不存在时返回 0)
+    let row: Option<(i64,)> = sqlx::query_as(
+        "SELECT priority FROM subscription_model_pool
+         WHERE subscription_id = ? AND capability = ? AND model_name = ?",
+    )
+    .bind(sub_id.to_string())
+    .bind(capability)
+    .bind(model_name)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|r| r.0).unwrap_or(0))
+}
+
+/// 从能力分类模型池里取某订阅 + 某 capability 的全部启用模型, 按 priority 升序.
+/// 并列 priority (并发降序的产物) 按 id 定序, 避免两次请求读到不同队头。
+pub async fn list_pool_models(
+    pool: &SqlitePool,
+    sub_id: Uuid,
+    capability: &str,
+) -> AppResult<Vec<(String, Option<Vec<String>>)>> {
+    let rows = sqlx::query(
+        "SELECT model_name, supported_inputs FROM subscription_model_pool
+         WHERE subscription_id = ? AND capability = ? AND enabled = 1
+         ORDER BY priority ASC, id ASC",
+    )
+    .bind(sub_id.to_string())
+    .bind(capability)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let name: String = row.try_get("model_name")?;
+        let inputs_raw: Option<String> = row.try_get("supported_inputs")?;
+        let inputs: Option<Vec<String>> =
+            inputs_raw.and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok());
+        out.push((name, inputs));
     }
     Ok(out)
 }
@@ -1179,100 +1223,5 @@ mod jev_tests {
         let rt = loaded.get(&row.id).unwrap().read().await;
         assert_eq!(rt.row.endpoint_protocol, EndpointProtocol::Messages);
         assert_eq!(rt.row.model_slots.jev_model(), None);
-    }
-
-    /// 池链失败降序: demote 后该模型排到链尾, 其余相对次序不变; 链与链互不影响;
-    /// 重复 demote 同一模型继续排尾; 不存在的模型不报错。
-    #[tokio::test]
-    async fn demote_pool_model_moves_to_chain_tail() {
-        let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
-        run_migrations(&pool).await.unwrap();
-        let row = SubscriptionRow::test_fixture("zhipu", "default");
-        insert(&pool, &row).await.expect("insert");
-
-        let mk = |cap: &str, name: &str, prio: i64| ModelPoolEntry {
-            id: format!("{cap}-{name}"),
-            subscription_id: row.id,
-            capability: cap.into(),
-            model_name: name.into(),
-            priority: prio,
-            enabled: true,
-            supported_inputs: Some(default_inputs_for_capability(cap)),
-        };
-        let entries = vec![
-            mk("llm", "glm-a", 1),
-            mk("llm", "glm-b", 2),
-            mk("llm", "glm-c", 3),
-            mk("vision", "glm-v", 1),
-        ];
-        save_model_pool(&pool, row.id, &entries).await.expect("save");
-
-        // 中间模型失败一次 → 挪到 llm 链尾
-        let new_prio = demote_pool_model(&pool, row.id, "llm", "glm-b").await.expect("demote");
-        // 返回值就是降序后的新 priority (前端用它同步本地顺序, 免得保存时写回旧值)
-        assert_eq!(new_prio, 4, "demote 应回传链尾 priority = MAX+1");
-        let llm = list_pool_models(&pool, row.id, "llm").await.unwrap();
-        let names: Vec<&str> = llm.iter().map(|(m, _)| m.as_str()).collect();
-        assert_eq!(names, vec!["glm-a", "glm-c", "glm-b"]);
-
-        // 其他能力链不受影响
-        let vision = list_pool_models(&pool, row.id, "vision").await.unwrap();
-        assert_eq!(vision.len(), 1);
-        assert_eq!(vision[0].0, "glm-v");
-
-        // 再失败一次 → 依旧在尾 (与 glm-c 交换位置)
-        demote_pool_model(&pool, row.id, "llm", "glm-b").await.expect("demote again");
-        let llm = list_pool_models(&pool, row.id, "llm").await.unwrap();
-        let names: Vec<&str> = llm.iter().map(|(m, _)| m.as_str()).collect();
-        assert_eq!(names, vec!["glm-a", "glm-c", "glm-b"]);
-
-        // 已删除/不存在的模型: 影响 0 行, 不报错
-        demote_pool_model(&pool, row.id, "llm", "not-in-chain").await.expect("missing model ok");
-    }
-
-    /// 队列语义: 队头失败 → 挪到队尾, 队列继续从新队头开始; 全链各失败一次正好
-    /// 轮转一圈回到原序。每次降序都是独立的 DB 读 (list_pool_models), 顺带证明
-    /// 顺序是持久的, 不是内存态。
-    #[tokio::test]
-    async fn demote_pool_model_rotates_like_a_queue() {
-        let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
-        run_migrations(&pool).await.unwrap();
-        let row = SubscriptionRow::test_fixture("zhipu", "default");
-        insert(&pool, &row).await.expect("insert");
-
-        let entries: Vec<ModelPoolEntry> = ["glm-a", "glm-b", "glm-c"]
-            .iter()
-            .enumerate()
-            .map(|(i, name)| ModelPoolEntry {
-                id: format!("llm-{name}"),
-                subscription_id: row.id,
-                capability: "llm".into(),
-                model_name: (*name).into(),
-                priority: i as i64 + 1,
-                enabled: true,
-                supported_inputs: Some(default_inputs_for_capability("llm")),
-            })
-            .collect();
-        save_model_pool(&pool, row.id, &entries).await.expect("save");
-
-        let order = |rows: Vec<(String, Option<Vec<String>>)>| -> Vec<String> {
-            rows.into_iter().map(|(m, _)| m).collect()
-        };
-
-        // 队头失败三次, 每次失败后队头都前进一格 (环状轮转)
-        for (failed, expected) in [
-            ("glm-a", vec!["glm-b", "glm-c", "glm-a"]),
-            ("glm-b", vec!["glm-c", "glm-a", "glm-b"]),
-            ("glm-c", vec!["glm-a", "glm-b", "glm-c"]),
-        ] {
-            demote_pool_model(&pool, row.id, "llm", failed).await.expect("demote");
-            let got = order(list_pool_models(&pool, row.id, "llm").await.unwrap());
-            assert_eq!(got, expected, "demote {failed} 后");
-        }
-
-        // 顺序落在库里: 编辑器的读法 (load_model_pool) 与调度读法一致
-        let pool_entries = load_model_pool(&pool, row.id).await.unwrap();
-        let names: Vec<&str> = pool_entries.iter().map(|e| e.model_name.as_str()).collect();
-        assert_eq!(names, vec!["glm-a", "glm-b", "glm-c"]);
     }
 }

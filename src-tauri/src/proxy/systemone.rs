@@ -44,6 +44,7 @@ use crate::proxy::upstream;
 use crate::state::AppState;
 use crate::virtual_model::scheduler::build_candidate_order;
 use crate::virtual_model::RoutingMode;
+use crate::virtual_model::model::RouteTarget;
 
 /// 一次出站请求的全部内容, 由订阅快照 + 客户端 body 纯函数算出 (探测复用同一个函数)。
 #[derive(Debug, Clone)]
@@ -242,13 +243,7 @@ pub async fn run_candidates<S: AttemptSink + Send>(cands: &[Candidate], sink: &m
         sink.record(c, &r, retry_count).await;
         match r {
             AttemptResult::Http { status, body, body_text } => {
-                // 只有 2xx 才算 Done (成功返回客户端)。
-                // 4xx / 5xx 不管 ShouldRetry::Yes 还是 No, 都 continue 试下一条候选:
-                //   - 401/403/429 → classify_response 判 No 是 B 变体的"切下一家"语义,
-                //     不是"Done 返回客户端"; 循环耗尽后走 Exhausted。
-                //   - 400/404/422 等请求本身错 → 记 last_rejection, 循环耗尽后 RequestRejected。
-                //   - 5xx → classify_response 判 Yes 继续, 循环耗尽后走 Exhausted。
-                if status.is_success() {
+                if let ShouldRetry::No = classify_response(status.as_u16(), None) {
                     return LoopEnd::Done { index, status, body };
                 }
                 last_rejection = is_request_error(status).then_some((status, body, body_text));
@@ -335,6 +330,7 @@ pub fn log_entry(
         status,
         http_status,
         ttft_ms: None,
+        first_content_ms: None,
         total_latency_ms: Some(latency_ms),
         upstream_input_tokens: input,
         upstream_output_tokens: output,
@@ -343,6 +339,8 @@ pub fn log_entry(
         retry_count,
         error_message,
         upstream_response_body: upstream_body,
+        monitor_session: None,
+        trace_id: ctx.trace_id.clone(),
         client_tool: ctx.info.tool,
         client_user_agent: ctx.info.user_agent.clone(),
         client_version: ctx.info.version.clone(),
@@ -354,6 +352,9 @@ pub fn log_entry(
         effort_source: None,
         upstream_effort: None,
         tool_calls: ToolLogFields::empty(),
+        headers: ctx.header_log(),
+        net: ctx.net_log(),
+        plugins_applied: ctx.plugins_applied.clone(),
     }
 }
 
@@ -362,6 +363,8 @@ struct LiveSink<'s> {
     ctx: &'s ClientContext,
     mode: RoutingMode,
     start: Instant,
+    /// 最近一次 send 采集到的上游两组头, record 写日志时取用。
+    capture: crate::proxy::header_log::UpstreamHeaderCapture,
 }
 
 impl AttemptSink for LiveSink<'_> {
@@ -371,12 +374,22 @@ impl AttemptSink for LiveSink<'_> {
             if self.mode == RoutingMode::Sticky {
                 if let Some(key) = self.ctx.session_key.as_deref() {
                     let mut t = self.state.session_affinity.lock().unwrap_or_else(|e| e.into_inner());
-                    t.pin(VirtualModelName::Jev, key, c.sub_id, Instant::now());
+                    t.pin(VirtualModelName::Jev, key, RouteTarget { subscription_id: c.sub_id, upstream_model: None }, Instant::now());
                 }
             }
             info!(sub_id = %c.sub_id, display_name = %c.display_name, real_model = %c.outbound.real_model, url = %c.outbound.url, "forwarding systemone request");
-            emit_attempt_started(self.state, c.sub_id, VirtualModelName::Jev);
-            let result = upstream::send(
+            emit_attempt_started(self.state, c.sub_id, VirtualModelName::Jev, self.ctx);
+            let api_key = c.rt.read().await.row.api_key.clone();
+            self.capture = crate::proxy::header_log::UpstreamHeaderCapture {
+                request: crate::proxy::header_log::capture_untagged(
+                    &c.outbound.headers,
+                    self.ctx.log_headers,
+                    &[api_key.as_str()],
+                ),
+                response: None,
+                net: None,
+            };
+            let (result, net) = upstream::send_timed(
                 &self.state.http_client,
                 &c.outbound.url,
                 c.outbound.body.to_vec(),
@@ -384,6 +397,10 @@ impl AttemptSink for LiveSink<'_> {
                 false,
             )
             .await;
+            self.capture.net = Some(net);
+            if let Ok(resp) = &result {
+                self.capture.response = crate::proxy::header_log::serialize(resp.headers(), self.ctx.log_headers);
+            }
             let r = match result {
                 Ok(upstream::UpstreamResponse::NonStreaming { status, body, body_text, .. }) => {
                     AttemptResult::Http { status, body, body_text }
@@ -412,7 +429,16 @@ impl AttemptSink for LiveSink<'_> {
             )
             .await;
             let latency = self.start.elapsed().as_millis() as u64;
-            let _ = self.state.request_log_tx.try_send(log_entry(c, r, retry_count, self.ctx, latency));
+            // System One never forwards client headers: an empty client map
+            // keeps the classifier from ever reporting `forwarded`.
+            let hints = c.rt.read().await.row.source_hints();
+            let attempt_ctx = self.ctx.with_upstream_headers(
+                std::mem::take(&mut self.capture),
+                &hints,
+                &axum::http::HeaderMap::new(),
+                self.start,
+            );
+            let _ = self.state.request_log_tx.try_send(log_entry(c, r, retry_count, &attempt_ctx, latency));
         })
     }
 }
@@ -431,7 +457,7 @@ pub async fn dispatch(state: &AppState, raw_body: Bytes, client_model: String, c
     let pinned = match (vm_config.mode, ctx.session_key.as_deref()) {
         (RoutingMode::Sticky, Some(key)) => {
             let mut t = state.session_affinity.lock().unwrap_or_else(|e| e.into_inner());
-            t.get(vm, key, Instant::now())
+            t.get(vm.clone(), key, Instant::now())
         }
         _ => None,
     };
@@ -442,7 +468,7 @@ pub async fn dispatch(state: &AppState, raw_body: Bytes, client_model: String, c
         Utc::now(),
         // jev has no four-slot mapping, so the wall clock never filters here.
         WallClock::now(),
-        pinned,
+        pinned.as_ref(),
     )
     .await;
     drop(subs_map);
@@ -480,7 +506,7 @@ pub async fn dispatch(state: &AppState, raw_body: Bytes, client_model: String, c
         });
     }
 
-    let mut sink = LiveSink { state, ctx, mode: vm_config.mode, start: Instant::now() };
+    let mut sink = LiveSink { state, ctx, mode: vm_config.mode, start: Instant::now(), capture: Default::default() };
     match run_candidates(&cands, &mut sink).await {
         LoopEnd::Done { index, status, body } => {
             let body = if status.is_success() {
@@ -499,7 +525,7 @@ pub async fn dispatch(state: &AppState, raw_body: Bytes, client_model: String, c
             let subs_map = state.subscriptions.read().await;
             let mut summary = Vec::new();
             let now = Utc::now();
-            for sub_id in &vm_config.subscription_ids {
+            for sub_id in &vm_config.unique_subscription_ids() {
                 if let Some(rt) = subs_map.get(sub_id) {
                     let g = rt.read().await;
                     let exceeded = g.row.token_quotas.first_exceeded(&g.quota_usage, now).map(|p| p.label_zh());
