@@ -19,6 +19,8 @@ export const CLIENT_ALIASES: Record<VirtualModelName, string[]> = {
   "model-multimodal": ["model-multimodal"],
   "model-speech": ["model-speech"],
   "model-embedding": ["model-embedding"],
+  "model-chat": ["model-chat"],
+  "model-image": ["model-image"],
 };
 
 /** 照抄 src-tauri/src/proxy/server.rs::build_router —— 唯一事实来源 */

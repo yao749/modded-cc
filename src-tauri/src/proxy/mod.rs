@@ -28,6 +28,7 @@ pub mod session_key;
 pub mod sse;
 pub mod sse_framing;
 pub mod systemone;
+pub mod task_route;
 pub mod tool_log;
 pub mod transform;
 pub mod upstream;

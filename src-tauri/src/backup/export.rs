@@ -209,7 +209,7 @@ mod tests {
             upstream_models: Vec::new(),
         });
         let file = build_export(&r, &v, None, "6.1.0", Utc::now()).unwrap();
-        assert_eq!(file.virtual_models.len(), 11);
+        assert_eq!(file.virtual_models.len(), 13);
         assert!(file.virtual_models.iter().any(|v| v.name.is_jev()));
     }
 
@@ -221,7 +221,7 @@ mod tests {
         assert!(file.subscriptions.iter().all(|s| s.secret_refs.is_none()));
         let text = serde_json::to_string(&file).unwrap();
         assert!(!text.contains("sk-a") && !text.contains("\"hk\""), "{text}");
-        assert_eq!(file.virtual_models.len(), 10, "无绑定的 model-jev 不输出, 其余十个全部输出");
+        assert_eq!(file.virtual_models.len(), 12, "无绑定的 model-jev 不输出, 其余十二个全部输出");
         assert!(file.virtual_models.iter().all(|v| !v.name.is_jev()));
         let opus = file.virtual_models.iter().find(|v| v.name == VirtualModelName::Opus).unwrap();
         assert_eq!(opus.mode, RoutingMode::Sticky);

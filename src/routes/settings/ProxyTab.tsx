@@ -8,6 +8,7 @@ import {
 import { useT } from "@/i18n";
 import { HttpsCertSection } from "./HttpsCertSection";
 import { ProxyRestartNotice } from "./ProxyRestartNotice";
+import { TaskRoutingSection } from "./TaskRoutingSection";
 import type { SettingsForm } from "./useSettingsForm";
 
 /** 代理: 协议模式 / 端口 / 监听地址 / 请求体上限 + (https 时) 证书. */
@@ -194,6 +195,9 @@ export function ProxyTab({ form }: { form: SettingsForm }) {
 
       {/* HTTPS 证书 (cc-router 自签 CA) — 仅 proxy_mode 包含 https 时显示 */}
       {httpsEnabled && <HttpsCertSection />}
+
+      {/* 任务路由 (model-auto): 按请求内容自动选虚拟模型, 改动即时生效无需重启 */}
+      <TaskRoutingSection form={form} />
     </>
   );
 }

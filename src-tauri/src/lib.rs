@@ -261,6 +261,7 @@ pub fn run() {
             commands::integrations::read_claude_code_settings,
             commands::integrations::inspect_claude_code_settings,
             commands::integrations::write_claude_code_settings,
+
         ])
         .build(tauri::generate_context!())
         .expect("构建 cc-router 时发生错误");
@@ -363,6 +364,9 @@ async fn bootstrap(
     let kiro_oauth = Arc::new(oauth::kiro::KiroOAuthManager::new(pool.clone()));
     let (notify_hub, notify_rx) = notify::NotifyHub::new();
 
+    let settings_arc = Arc::new(RwLock::new(settings));
+    let http_bound_port_arc = Arc::new(RwLock::new(None));
+
     let state = AppState {
         db: pool,
         providers: Arc::new(std::sync::RwLock::new(Arc::new(provider::registry::ProviderRegistry::builtin(providers)))),
@@ -374,8 +378,8 @@ async fn bootstrap(
         subscriptions: subscriptions_arc,
         route_edits: Default::default(),
         virtual_models: Arc::new(RwLock::new(virtual_models)),
-        settings: Arc::new(RwLock::new(settings)),
-        http_bound_port: Arc::new(RwLock::new(None)),
+        settings: settings_arc,
+        http_bound_port: http_bound_port_arc,
         https_bound_port: Arc::new(RwLock::new(None)),
         proxy: Arc::new(proxy::controller::ProxyController::new(
             proxy::listeners::BindOpts::DEFAULT,

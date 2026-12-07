@@ -19,6 +19,10 @@ pub enum VirtualModelName {
     Speech,
     /// 向量嵌入模型池
     Embedding,
+    /// 对话模型池
+    Chat,
+    /// 图片/视频生成池 (文生图 / 文生视频 / 图生视频)
+    Image,
     Custom(std::sync::Arc<str>),
 }
 
@@ -31,6 +35,9 @@ pub enum CapabilityCategory {
     Multimodal,
     Speech,
     Embedding,
+    Chat,
+    /// 图片/视频生成 (与 Vision 图片理解区分: Vision=理解侧, Image=生成侧)
+    Image,
 }
 
 impl CapabilityCategory {
@@ -41,21 +48,33 @@ impl CapabilityCategory {
             Self::Multimodal => "multimodal",
             Self::Speech => "speech",
             Self::Embedding => "embedding",
+            Self::Chat => "chat",
+            Self::Image => "image",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Vision => "图像/视频生成",
+            Self::Vision => "图片理解",
             Self::Llm => "大语言模型",
             Self::Multimodal => "全模态翻译",
             Self::Speech => "语音模型",
             Self::Embedding => "向量嵌入",
+            Self::Chat => "对话模型",
+            Self::Image => "图片/视频生成",
         }
     }
 
-    pub fn all() -> [CapabilityCategory; 5] {
-        [Self::Vision, Self::Llm, Self::Multimodal, Self::Speech, Self::Embedding]
+    pub fn all() -> [CapabilityCategory; 7] {
+        [
+            Self::Vision,
+            Self::Llm,
+            Self::Multimodal,
+            Self::Speech,
+            Self::Embedding,
+            Self::Chat,
+            Self::Image,
+        ]
     }
 }
 
@@ -88,6 +107,8 @@ impl VirtualModelName {
             VirtualModelName::Multimodal => "model-multimodal",
             VirtualModelName::Speech => "model-speech",
             VirtualModelName::Embedding => "model-embedding",
+            VirtualModelName::Chat => "model-chat",
+            VirtualModelName::Image => "model-image",
             VirtualModelName::Custom(name) => name,
         }
     }
@@ -129,6 +150,8 @@ impl VirtualModelName {
             "model-multimodal" => return Some(Self::Multimodal),
             "model-speech" => return Some(Self::Speech),
             "model-embedding" => return Some(Self::Embedding),
+            "model-chat" => return Some(Self::Chat),
+            "model-image" => return Some(Self::Image),
             _ => {}
         }
 
@@ -180,6 +203,8 @@ impl VirtualModelName {
             | VirtualModelName::Multimodal
             | VirtualModelName::Speech
             | VirtualModelName::Embedding
+            | VirtualModelName::Chat
+            | VirtualModelName::Image
             | VirtualModelName::Custom(_) => {
                 SubscriptionSlot::Sonnet
             }
@@ -199,6 +224,8 @@ impl VirtualModelName {
             | VirtualModelName::Multimodal
             | VirtualModelName::Speech
             | VirtualModelName::Embedding
+            | VirtualModelName::Chat
+            | VirtualModelName::Image
             | VirtualModelName::Custom(_) => None,
             other => Some(other.slot()),
         }
@@ -221,6 +248,8 @@ impl VirtualModelName {
                 | VirtualModelName::Multimodal
                 | VirtualModelName::Speech
                 | VirtualModelName::Embedding
+                | VirtualModelName::Chat
+                | VirtualModelName::Image
         )
     }
 
@@ -237,7 +266,9 @@ impl VirtualModelName {
             | VirtualModelName::Llm
             | VirtualModelName::Multimodal
             | VirtualModelName::Speech
-            | VirtualModelName::Embedding => RoutingParadigm::Pool,
+            | VirtualModelName::Embedding
+            | VirtualModelName::Chat
+            | VirtualModelName::Image => RoutingParadigm::Pool,
             VirtualModelName::Jev => RoutingParadigm::Both,
             // 自定义虚拟模型走自己的绑定, 不属于四槽也不属于能力池。
             VirtualModelName::Custom(_) => RoutingParadigm::Both,
@@ -252,11 +283,13 @@ impl VirtualModelName {
             VirtualModelName::Multimodal => Some(CapabilityCategory::Multimodal),
             VirtualModelName::Speech => Some(CapabilityCategory::Speech),
             VirtualModelName::Embedding => Some(CapabilityCategory::Embedding),
+            VirtualModelName::Chat => Some(CapabilityCategory::Chat),
+            VirtualModelName::Image => Some(CapabilityCategory::Image),
             _ => None,
         }
     }
 
-    /// 绑定隔离: model-jev 只收 systemone 订阅, 其余五个只收对话类 (messages) 订阅。
+    /// 绑定隔离: model-jev 只收 systemone 订阅, 其余六个只收对话类 (messages) 订阅。
     /// 写入 (绑定命令)、导入、运行时三处都用它判断。
     pub fn accepts(&self, protocol: crate::provider::model::EndpointProtocol) -> bool {
         use crate::provider::model::EndpointProtocol;
@@ -282,8 +315,8 @@ impl VirtualModelName {
         })
     }
 
-    /// 全部内置变体: 旧 6 个 + 5 个能力分类新名 (不含自定义虚拟模型)。
-    pub fn all() -> [VirtualModelName; 11] {
+    /// 全部内置变体: 旧 6 个 + 7 个能力分类新名 (不含自定义虚拟模型)。
+    pub fn all() -> [VirtualModelName; 13] {
         [
             Self::Fable,
             Self::Opus,
@@ -296,6 +329,8 @@ impl VirtualModelName {
             Self::Multimodal,
             Self::Speech,
             Self::Embedding,
+            Self::Chat,
+            Self::Image,
         ]
     }
 }
@@ -564,7 +599,7 @@ mod tests {
         assert_eq!(VirtualModelName::parse("model-jev"), Some(VirtualModelName::Jev));
         assert_eq!(VirtualModelName::Jev.as_str(), "model-jev");
         assert_eq!(serde_json::to_string(&VirtualModelName::Jev).unwrap(), "\"model-jev\"");
-        assert_eq!(VirtualModelName::all().len(), 11);
+        assert_eq!(VirtualModelName::all().len(), 13);
         assert!(VirtualModelName::Jev.is_jev() && !VirtualModelName::Jev.is_fallback());
         // jev-latest 这类客户端模型名不能被识别成 jev (路由由路径决定, 不由 body 决定)
         assert_eq!(VirtualModelName::parse("jev-latest"), None);

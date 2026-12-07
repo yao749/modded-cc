@@ -71,6 +71,7 @@ pub struct AppState {
     /// 「本机通行」密钥 (cc-router-tui 用). 每次启动重新生成, 只存在于内存和 runtime.json,
     /// 不进 settings / DB / 任何 DTO。读取方只有 proxy/server.rs (写文件) 与 proxy/web/ 的两个中间件。
     pub local_secret: Arc<String>,
+
 }
 
 impl AppState {

@@ -129,6 +129,45 @@ pub struct Settings {
     /// 每日用量汇总的本地触发时间 (`HH:MM`), 桌面通知与通知插件共用。默认 `21:00`。
     #[serde(default = "default_daily_summary_time")]
     pub daily_summary_time: String,
+    /// 任务感知路由: 客户端把模型名写 `model-auto` 时, 按请求内容自动识别任务类型
+    /// (coding / docs / vision / chat / translate) 并路由到映射表里的目标虚拟模型。
+    /// 默认关闭, 关闭时 `model-auto` 走现有 fallback 解析路径。
+    #[serde(default)]
+    pub task_routing: TaskRoutingSettings,
+}
+
+/// 任务感知路由配置 (model-auto)。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskRoutingSettings {
+    /// 总开关。默认 false。
+    pub enabled: bool,
+    /// 映射表未命中时的兜底虚拟模型名。
+    pub fallback_model: String,
+    /// 任务类型 → 目标虚拟模型名。
+    pub rules: Vec<TaskRoutingRule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskRoutingRule {
+    pub task: String,
+    pub target: String,
+}
+
+impl Default for TaskRoutingSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            fallback_model: "model-fable".to_string(),
+            rules: vec![
+                TaskRoutingRule { task: "coding".into(), target: "model-opus".into() },
+                TaskRoutingRule { task: "docs".into(), target: "model-haiku".into() },
+                TaskRoutingRule { task: "image_gen".into(), target: "model-image".into() },
+                TaskRoutingRule { task: "vision".into(), target: "model-vision".into() },
+                TaskRoutingRule { task: "chat".into(), target: "model-sonnet".into() },
+                TaskRoutingRule { task: "translate".into(), target: "model-llm".into() },
+            ],
+        }
+    }
 }
 
 fn default_port() -> u16 {
@@ -216,6 +255,7 @@ impl Default for Settings {
             desktop_notifications_enabled: false,
             desktop_notification_events: default_desktop_notification_events(),
             daily_summary_time: default_daily_summary_time(),
+            task_routing: TaskRoutingSettings::default(),
         }
     }
 }
@@ -247,6 +287,7 @@ pub struct SettingsPatch {
     pub desktop_notifications_enabled: Option<bool>,
     pub desktop_notification_events: Option<Vec<String>>,
     pub daily_summary_time: Option<String>,
+    pub task_routing: Option<TaskRoutingSettings>,
 }
 
 impl Settings {
@@ -325,6 +366,9 @@ impl Settings {
         }
         if let Some(p) = patch.daily_summary_time {
             self.daily_summary_time = p;
+        }
+        if let Some(p) = patch.task_routing {
+            self.task_routing = p;
         }
     }
 }
@@ -651,5 +695,40 @@ mod tests {
         assert!(!s.auto_check_updates);
         s.apply_patch(SettingsPatch::default());
         assert!(!s.auto_check_updates);
+    }
+
+    #[test]
+    fn task_routing_defaults() {
+        let tr = TaskRoutingSettings::default();
+        assert!(!tr.enabled);
+        assert_eq!(tr.fallback_model, "model-fable");
+        assert_eq!(tr.rules.len(), 6);
+        assert_eq!(tr.rules[0].task, "coding");
+        assert_eq!(tr.rules[0].target, "model-opus");
+    }
+
+    #[test]
+    fn legacy_settings_json_without_task_routing_loads_defaults() {
+        // 老版本 settings.json 没有该字段, serde(default) 填默认 (关闭 + 默认映射表)
+        let s: Settings = serde_json::from_str(r#"{ "proxy_port": 23456 }"#).unwrap();
+        assert_eq!(s.task_routing, TaskRoutingSettings::default());
+    }
+
+    #[test]
+    fn apply_patch_sets_task_routing() {
+        let mut s = Settings::default();
+        let tr = TaskRoutingSettings {
+            enabled: true,
+            fallback_model: "model-sonnet".into(),
+            rules: vec![TaskRoutingRule { task: "coding".into(), target: "model-fable".into() }],
+        };
+        s.apply_patch(SettingsPatch {
+            task_routing: Some(tr.clone()),
+            ..SettingsPatch::default()
+        });
+        assert_eq!(s.task_routing, tr);
+        // 不带该字段的 patch 不应把它改回去
+        s.apply_patch(SettingsPatch::default());
+        assert_eq!(s.task_routing, tr);
     }
 }

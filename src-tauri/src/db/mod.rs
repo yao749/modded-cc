@@ -1,4 +1,4 @@
-pub mod paths;
+﻿pub mod paths;
 
 use std::path::Path;
 

@@ -48,6 +48,8 @@ semver = "1.0.28"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 serde_yaml = "0.9.34"
+# crew 编排引擎: consumes/gate 的 glob 展开 (已是传递依赖, 提为直接依赖)
+glob = "0.3.4"
 
 tokio = { version = "1.54.1", features = ["full"] }
 axum = { version = "0.8.9", features = ["http2", "macros"] }

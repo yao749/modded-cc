@@ -15,13 +15,15 @@ export const VM_ORDER: VirtualModelName[] = [
   "model-jev",
 ];
 
-/** 魔改新增: 5 个能力分类虚拟模型 (走能力池而非经典四槽) */
+/** 魔改新增: 7 个能力分类虚拟模型 (走能力池而非经典四槽) */
 export const POOL_VM_ORDER: VirtualModelName[] = [
   "model-vision",
   "model-llm",
   "model-multimodal",
   "model-speech",
   "model-embedding",
+  "model-chat",
+  "model-image",
 ];
 
 /** 与 POOL_VM_ORDER 同内容的 Set, 用于 VirtualModels 页面过滤非能力卡片 */
@@ -94,6 +96,16 @@ export const VM_META: Record<VirtualModelName, VmMeta> = {
     purposeEnKey: "vm.embedding.purposeEn",
     labelKey: "vm.embedding.label",
   },
+  "model-chat": {
+    purposeKey: "vm.chat.purpose",
+    purposeEnKey: "vm.chat.purposeEn",
+    labelKey: "vm.chat.label",
+  },
+  "model-image": {
+    purposeKey: "vm.image.purpose",
+    purposeEnKey: "vm.image.purposeEn",
+    labelKey: "vm.image.label",
+  },
 };
 
 /** fallback / jev 不绑四槽 (fallback 走原样透传, jev 走自己的 jev 槽) */
@@ -109,6 +121,8 @@ const SLOT_BY_VM: Record<VirtualModelName, SubscriptionSlot | null> = {
   "model-multimodal": null,
   "model-speech": null,
   "model-embedding": null,
+  "model-chat": null,
+  "model-image": null,
 };
 
 export function vmNameToSlot(name: VirtualModelName): SubscriptionSlot | null {

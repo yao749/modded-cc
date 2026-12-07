@@ -315,6 +315,24 @@ async fn demote_failed_subject(
     }
 }
 
+/// 非流式「假成功」检测: Anthropic 消息体 200 但没有任何有效内容块
+/// (content 为空数组, 或所有块都是空白文本)。池里额度耗尽的模型常这样回包。
+/// 没有 content 字段说明不是消息格式, 不判 (返回 false)。
+fn non_stream_body_empty(body: &Value) -> bool {
+    let Some(blocks) = body.get("content").and_then(Value::as_array) else {
+        return false;
+    };
+    !blocks.iter().any(|b| match b.get("type").and_then(Value::as_str) {
+        Some("text") => b
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|t| !t.trim().is_empty()),
+        // tool_use / thinking / image 等非文本块都算有内容
+        Some(_) => true,
+        None => false,
+    })
+}
+
 pub async fn dispatch(
     state: &AppState,
     model: &str,
@@ -339,6 +357,38 @@ pub async fn dispatch(
             &format!("{} 只接收联网搜索请求 (tools 里只有一个 web_search 工具)", p.vm_name()),
         ));
     }
+
+    // 任务感知路由 (model-auto): 开关开启且模型名为 model-auto (含 anthropic/ openai/ 前缀变体) 时,
+    // 按请求内容识别任务类型 (x-cc-task 显式头优先), 把后续使用的模型名替换为映射表命中的
+    // 目标。target 支持两种格式:
+    //   "model-llm"                 → 虚拟模型整体 (走池链/四槽调度)
+    //   "model-llm:claude-sonnet-4" → 锁定到该虚拟模型下的某个具体真实模型
+    // 开关关闭时 model-auto 不落在这里: 下方 resolve 解析不出它, 按现状走 overloaded fallback。
+    // 其它模型名行为完全不变。
+    let (task_route_vm, forced_real_model): (Option<String>, Option<String>) = {
+        if VirtualModelName::without_prefix(model) != "model-auto" {
+            (None, None)
+        } else {
+            let task_routing = state.settings.read().await.task_routing.clone();
+            if !task_routing.enabled {
+                (None, None)
+            } else {
+                let task = crate::proxy::task_route::classify(&client_headers, &request_body);
+                let target = crate::proxy::task_route::resolve_auto_model(task, &task_routing);
+                let (vm_part, forced) = match target.split_once(':') {
+                    Some((vm, real)) => (vm.to_string(), Some(real.to_string())),
+                    None => (target.clone(), None),
+                };
+                info!(
+                    task, target = %target,
+                    forced = forced.as_deref().unwrap_or(""),
+                    "task routing: model-auto 按任务类型改派"
+                );
+                (Some(vm_part), forced)
+            }
+        }
+    };
+    let model: &str = task_route_vm.as_deref().unwrap_or(model);
 
     let mut vm_config = {
         let models = state.virtual_models.read().await;
@@ -596,6 +646,41 @@ pub async fn dispatch(
         out
     } else {
         order.candidates().map(|(p, s)| (p, s, None)).collect()
+    };
+
+    // 锁定具体真实模型: 有 forced_real_model 时只保留那个模型对应的候选。
+    // 池 VM 过滤 chain_model; 经典 VM 先算出哪些 sub_id 的 slot_model == forced 再过滤。
+    let candidates: Vec<(usize, Uuid, Option<String>)> = if let Some(forced) = forced_real_model.as_deref() {
+        // 经典 VM 预计算: 此刻哪个订阅的该槽位真实模型 == forced
+        let allowed_subs: std::collections::HashSet<Uuid> = if !is_capability_based {
+            let subs_map = state.subscriptions.read().await;
+            let mut allowed = std::collections::HashSet::new();
+            for (_, sub_id, _) in &candidates {
+                if let Some(rt) = subs_map.get(sub_id) {
+                    let g = rt.read().await;
+                    if let Ok(Some(m)) = candidate_model_or_skip(&g.row, vm_name.clone(), clock) {
+                        if m == forced {
+                            allowed.insert(*sub_id);
+                        }
+                    }
+                }
+            }
+            allowed
+        } else {
+            std::collections::HashSet::new()
+        };
+        candidates
+            .into_iter()
+            .filter(|(_, sub_id, chain_model)| {
+                if is_capability_based {
+                    chain_model.as_deref() == Some(forced)
+                } else {
+                    allowed_subs.contains(sub_id)
+                }
+            })
+            .collect()
+    } else {
+        candidates
     };
 
     for (position, sub_id, chain_model) in candidates {
@@ -1837,7 +1922,18 @@ pub async fn dispatch(
                     ToolLogFields::request_only(&ctx.tools)
                 };
 
-                let (req_status, error_message, upstream_body_log) = if is_success {
+                // 「假成功」检测: 200 但 content 全空 —— 按额度耗尽处理, 之后
+                // 记 quota 事件 + 降序并换下一个候选重试 (fallback 透传不参与)。
+                let empty_content =
+                    is_success && !is_fallback && non_stream_body_empty(&resp_body);
+
+                let (req_status, error_message, upstream_body_log) = if empty_content {
+                    (
+                        RequestStatus::Error,
+                        Some("空响应: 上游 200 但 content 为空, 已按额度耗尽降序".to_string()),
+                        body_text.as_deref().map(|s| truncate_body(s, ERROR_BODY_LIMIT)),
+                    )
+                } else if is_success {
                     (RequestStatus::Success, None, None)
                 } else {
                     (
@@ -1899,6 +1995,24 @@ pub async fn dispatch(
                 };
                 let _ = state.request_log_tx.try_send(entry);
 
+                if empty_content {
+                    // 假成功按额度耗尽处理: 记 quota 状态机事件 + 链内降序,
+                    // 然后换下一个候选重试; 复活等用户在池编辑页排查后手动调序。
+                    let _ = state_machine::apply(
+                        &state.db,
+                        &state.app_handle,
+                        &state.event_log_tx,
+                        rt.clone(),
+                        state_machine::Event::UpstreamSseError {
+                            is_quota_exhausted: true,
+                        },
+                    )
+                    .await;
+                    demote_failed_subject(state, &vm_name, sub_id, chain_capability, &real_model)
+                        .await;
+                    retry_count += 1;
+                    continue;
+                }
                 if !is_success {
                     demote_failed_subject(state, &vm_name, sub_id, chain_capability, &real_model).await;
                 }
@@ -2358,6 +2472,28 @@ mod tests {
     use super::*;
     use crate::subscription::model::SlotEfforts;
     use crate::subscription::schedule::{EnableWindow, ScheduleRule};
+
+    #[test]
+    fn non_stream_body_empty_flags_empty_content() {
+        // content 空数组 → 假成功
+        assert!(non_stream_body_empty(&serde_json::json!({
+            "content": [], "stop_reason": "end_turn"
+        })));
+        // 只有空白文本块 → 假成功
+        assert!(non_stream_body_empty(&serde_json::json!({
+            "content": [{"type": "text", "text": "  \n "}]
+        })));
+        // 有实际文本 → 正常
+        assert!(!non_stream_body_empty(&serde_json::json!({
+            "content": [{"type": "text", "text": "你好"}]
+        })));
+        // tool_use 块算有内容
+        assert!(!non_stream_body_empty(&serde_json::json!({
+            "content": [{"type": "tool_use", "name": "search", "input": {}}]
+        })));
+        // 非消息格式 (无 content 字段) 不判
+        assert!(!non_stream_body_empty(&serde_json::json!({"id": "msg_1"})));
+    }
 
     fn efforts_all_max() -> SlotEfforts {
         SlotEfforts {

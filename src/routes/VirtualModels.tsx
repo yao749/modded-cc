@@ -406,7 +406,11 @@ function AddSubscriptionDialog({
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState("");
   const candidates = allSubs.filter(
-    (s) => s.enabled && !existingIds.includes(s.id) && vmAccepts(vmName, s.endpoint_protocol),
+    (s) =>
+      s.enabled &&
+      s.routing_group === "classic" &&
+      !existingIds.includes(s.id) &&
+      vmAccepts(vmName, s.endpoint_protocol),
   );
 
   const providerName = (sub: SubscriptionDto) =>

@@ -29,15 +29,26 @@
 >
 > **魔改新增功能（官方版没有）：**
 >
-> - **能力池订阅**：新增 5 个能力分类虚拟模型 `model-vision` / `model-llm` / `model-multimodal` / `model-speech` / `model-embedding`，
+> - **7 个能力分类虚拟模型池**：
+>   | 虚拟模型 | 语义 | 典型模型 |
+>   |---|---|---|
+>   | `model-vision` | 图片理解（识图问答 / 图表解析 / OCR） | GPT-4o、qwen-vl-max、Claude Opus+Vision |
+>   | `model-llm` | 通用对话 LLM | GPT-4o、Claude Sonnet、qwen-max |
+>   | `model-chat` | 廉价对话闲聊 / 翻译 / 简单问答 | GPT-4o-mini、Claude Haiku |
+>   | `model-multimodal` | 音频 + 文本 + 图像混合（含 ASR / TTS 辅助） | GPT-4o、Gemini 2.0 Flash |
+>   | `model-speech` | 纯语音（ASR / TTS / 实时语音） | Whisper、Suno、GPT-4o-realtime |
+>   | `model-embedding` | 向量嵌入 / 重排 | text-embedding-3、bge-large、gte-large |
+>   | `model-image` | 图片 / 视频生成 | DALL·E 3、Flux、即梦、可灵、Sora |
 >   每个池订阅可挂一条按能力分类的模型链（优先级排序），客户端按能力名直接调用；
 > - **池链调度**：顺序 / 轮询 / 会话亲和三种模式——轮询每订阅只试链首，顺序与亲和在一个订阅内整链 fallback；
-> - **自动获取并填充**：拉取上游模型列表后按能力自动推断分类、一键填进链里；
+> - **空响应自动降级**：上游 200 但全程无内容时（真实模型被限速/卡住），自动按「额度耗尽」挪到链尾；
+> - **自动获取并填充**：拉取上游模型列表后按能力自动推断分类（生成模型自动进 image 池，理解模型自动进 vision 池），一键填进链里；
 > - **单模型测试 / 整链测试**：池编辑页与新建向导里逐个测试每个模型的连通性；
 > - **失败降级排序**：请求失败时自动把失败模型挪到链尾（池）或把失败订阅挪到队尾（经典四槽）；
 > - **分组隔离**：`routing_group` 把经典四槽订阅与池订阅完全隔离，互不污染路由与页面；
 > - **池订阅定时开关**：按星期/时段窗口启停池订阅，窗口外不参与调度；
 > - **实时路由双视图**：新版（流量拓扑）与魔改经典版（静态路由图 + 接入信息 + 虚拟模型映射）一键切换；
+> - **任务感知路由（model-auto）**：agent（workbuddy / trae / dsh）只配一个 `model-auto`，cc-router 按请求内容自动识别任务类型并选模型——识别 6 类（编码 / 文档 / 图片理解 / 闲聊 / 翻译 / 图片视频生成），显式头 `x-cc-task` 优先；每类任务可锁定到某个**具体真实模型**（例：`image_gen → model-image:flux-dev`）；
 > - 以及 Retry-After 冷却提示透传等细节修复。
 >
 > **同时合并了官方 v7.2.0 的全部内容**：插件系统、AgentMonitor 会话监控、新版实时路由 UI、receipts 小票主题、自定义虚拟模型等。

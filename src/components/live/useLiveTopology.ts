@@ -68,7 +68,7 @@ export function useLiveTopology(rows: readonly LiveRequest[], inflight: readonly
       vms.push(v);
     };
     const usedVms = new Set(traffic.map((x) => x.vm));
-    // ALL_VM_ORDER 含 5 个能力池 VM: 池订阅通过同步的绑定 (subscription_ids) 进入拓扑,
+    // ALL_VM_ORDER 含 6 个能力池 VM: 池订阅通过同步的绑定 (subscription_ids) 进入拓扑,
     // 没有流量也能显示, 与经典 VM 一致
     for (const name of ALL_VM_ORDER) {
       const v = vmsQ.data?.find((x) => x.name === name);

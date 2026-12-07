@@ -267,18 +267,27 @@ pub fn infer_capability(id: &str) -> Option<CapabilityCategory> {
     ]) {
         return Some(CapabilityCategory::Speech);
     }
-    // 图像 / 视频生成
+    // 图片/视频生成 (文生图 / 文生视频 / 图生视频)
     if has(&[
-        "dall-e", "dalle", "flux", "stable-diffusion", "sdxl", "imagen", "sora", "veo",
-        "kling", "runway", "midjourney", "seedream", "seedance", "cogvideo", "ideogram",
-        "recraft", "imagegen", "text-to-image", "t2i", "i2v", "t2v", "-image", "image-",
-        "-video", "video-",
+        "dall-e", "dalle", "flux", "stable-diffusion", "sdxl", "sd3", "imagen", "sora", "veo",
+        "kling", "可灵", "runway", "midjourney", "seedream", "seedance", "cogvideo", "ideogram",
+        "recraft", "imagegen", "text-to-image", "text-to-video", "t2i", "t2v", "i2v",
+        "gen-image", "image-gen", "diffusion", "即梦", "jimeng", "pika", "hunyuan-video",
+        "-image-gen", "-video-gen",
     ]) {
+        return Some(CapabilityCategory::Image);
+    }
+    // 图像理解 (多模态理解, 不是生成) — 只在没有生成特征且含视觉关键词时命中
+    if has(&["vision", "vl", "visionary", "grounding", "segment", "detect"]) {
         return Some(CapabilityCategory::Vision);
     }
     // 全模态
     if has(&["omni", "multimodal"]) {
         return Some(CapabilityCategory::Multimodal);
+    }
+    // 对话模型 (模型名含 chat 关键字 → 对话模型池)
+    if has(&["chat"]) {
+        return Some(CapabilityCategory::Chat);
     }
     // 对话 / 语言模型 (宽兜底, 覆盖主流厂商命名)
     if has(&[

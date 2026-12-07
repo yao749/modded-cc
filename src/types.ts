@@ -115,12 +115,14 @@ export type VirtualModelName =
   | "model-haiku"
   | "model-fallback"
   | "model-jev"
-  // 5 个能力分类模型池 (model-vision / model-llm / model-multimodal / model-speech / model-embedding)
+  // 7 个能力分类模型池 (model-vision / model-llm / model-multimodal / model-speech / model-embedding / model-chat / model-image)
   | "model-vision"
   | "model-llm"
   | "model-multimodal"
   | "model-speech"
-  | "model-embedding";
+  | "model-embedding"
+  | "model-chat"
+  | "model-image";
 
 /** 端点协议: messages = 对话类 (三个对话入口); systemone = Jev 决策协议, 只服务 POST /v1/systemone */
 export type EndpointProtocol = "messages" | "systemone";
@@ -305,21 +307,25 @@ export interface ModelInfo {
   inferred_capability?: CapabilityCategory;
 }
 
-/** 5 种能力分类 — 与后端 VirtualModelName 新变体一一对应. */
+/** 7 种能力分类 — 与后端 VirtualModelName 新变体一一对应. */
 export type CapabilityCategory =
   | "vision"
   | "llm"
   | "multimodal"
   | "speech"
-  | "embedding";
+  | "embedding"
+  | "chat"
+  | "image";
 
 /** 能力分类 → 显示标签 (中文). */
 export const CAPABILITY_LABEL: Record<CapabilityCategory, string> = {
-  vision: "图像/视频生成",
+  vision: "图片理解",
   llm: "大语言模型",
   multimodal: "全模态翻译",
   speech: "语音模型",
   embedding: "向量嵌入",
+  chat: "对话模型",
+  image: "图片/视频生成",
 };
 
 /** 能力分类 → 对应的虚拟模型名 (客户端请求的 model 字段). */
@@ -329,6 +335,8 @@ export const CAPABILITY_VIRTUAL_MODEL: Record<CapabilityCategory, VirtualModelNa
   multimodal: "model-multimodal",
   speech: "model-speech",
   embedding: "model-embedding",
+  chat: "model-chat",
+  image: "model-image",
 };
 
 /** 订阅的能力分类模型池条目. */
@@ -628,6 +636,8 @@ export interface SubscriptionPatch {
   connection?: ConnectionPatch;
   /** 包月 / 按量 */
   billing?: Billing;
+  /** 路由分组: classic 经典四槽 / pool 能力池。切换时前端会同步清空/写入 model_slots。 */
+  routing_group?: "classic" | "pool";
 }
 
 export interface TestConnectionResult {
@@ -760,9 +770,25 @@ export interface Settings {
   desktop_notification_events: string[];
   /** 每日用量汇总触发时间 (本地时间 HH:MM, 默认 "21:00") */
   daily_summary_time: string;
+  /** 任务感知路由 (model-auto); 默认关闭, 关闭时 model-auto 走 fallback */
+  task_routing: TaskRoutingSettings;
 }
 
 export type UpdateSource = "international" | "china";
+
+/** 任务感知路由 (model-auto) 的一条映射: 任务类型 → 目标虚拟模型名。 */
+export interface TaskRoutingRule {
+  task: string;
+  target: string;
+}
+
+/** 任务感知路由配置: 客户端模型名写 model-auto 时按请求内容自动选模型。 */
+export interface TaskRoutingSettings {
+  enabled: boolean;
+  /** 映射表未命中时的兜底虚拟模型名 */
+  fallback_model: string;
+  rules: TaskRoutingRule[];
+}
 
 export interface SettingsPatch {
   proxy_port?: number;
@@ -792,6 +818,7 @@ export interface SettingsPatch {
   desktop_notifications_enabled?: boolean;
   desktop_notification_events?: string[];
   daily_summary_time?: string;
+  task_routing?: TaskRoutingSettings;
   // 注意: auth_token 不在 patch 里,必须通过 generateNewToken() 改
 }
 
@@ -1792,3 +1819,4 @@ export type RebuildField =
   | "forward_headers"
   | "model_discovery_url"
   | "balance";
+

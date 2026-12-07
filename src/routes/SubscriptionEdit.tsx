@@ -241,11 +241,17 @@ export function SubscriptionEditPage() {
         if (errKey) return setSaveError(t("schedule.edit.saveInvalid", { slot: `model-${k}`, msg: t(errKey) }));
       }
     }
-    // 池订阅不写四槽: 模型链走 subscription_model_pool, 与订阅字段分开存
+    // 池订阅: 强制 routing_group="pool" 并清空四槽 (避免 UI 上经典 VM 继续引用它)
+    // 经典订阅: routing_group="classic"; 四槽照常写入
     const patch: SubscriptionPatch = poolMode
-      ? { display_name: displayName }
+      ? {
+          display_name: displayName,
+          routing_group: "pool",
+          model_slots: { fable: "", opus: "", sonnet: "", haiku: "" },
+        }
       : {
           display_name: displayName,
+          routing_group: "classic",
           model_slots: slots,
           slot_efforts: slotEfforts,
         };

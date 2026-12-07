@@ -11,7 +11,7 @@ import {
 } from "@/types";
 import { api } from "@/api/tauri";
 
-const CAPABILITIES: CapabilityCategory[] = ["vision", "llm", "multimodal", "speech", "embedding"];
+const CAPABILITIES: CapabilityCategory[] = ["vision", "llm", "chat", "multimodal", "speech", "embedding", "image"];
 
 /** 测试结果的行键: 同一模型可能同时挂在两条能力链里, 只用模型名会串色 */
 export const poolTestKey = (cap: string, model: string) => `${cap}\u0000${model}`;
@@ -44,13 +44,13 @@ interface Props {
     run: (cap: CapabilityCategory) => void;
   };
   /**
-   * 挂载后自动把 5 个能力分类的已保存模型各测一遍 (池总览「测试」进入时用)。
+   * 挂载后自动把 6 个能力分类的已保存模型各测一遍 (池总览「测试」进入时用)。
    * 等 entries 加载完再触发, 只触发一次; 与 externalTest 互斥 (托管时由父组件跑)。
    */
   autoTest?: boolean;
 }
 
-/** 5 个能力分类 Tab + 每类下多个模型行 (可排序/可切换启用/可删除). */
+/** 6 个能力分类 Tab + 每类下多个模型行 (可排序/可切换启用/可删除). */
 export function ModelPoolPicker({
   subscriptionId,
   entries,
@@ -175,7 +175,7 @@ export function ModelPoolPicker({
   // 同一能力分类下按 priority 排序
   const entriesByCap = useMemo(() => {
     const out: Record<CapabilityCategory, ModelPoolEntry[]> = {
-      vision: [], llm: [], multimodal: [], speech: [], embedding: [],
+      vision: [], llm: [], chat: [], multimodal: [], speech: [], embedding: [], image: [],
     };
     for (const e of entries) {
       (out[e.capability] ??= []).push(e);
@@ -296,7 +296,7 @@ export function ModelPoolPicker({
   }
 
   /**
-   * 一键: 模型列表为空时先自动获取 (onRefresh), 再按推断把 5 个能力分类一次性填好。
+   * 一键: 模型列表为空时先自动获取 (onRefresh), 再按推断把 6 个能力分类一次性填好。
    * 这是池页面「自动获取模型」的主入口 —— 不用切 5 次 tab 逐个点自动填充。
    */
   async function autoFetchAndFillAll() {
@@ -390,7 +390,7 @@ export function ModelPoolPicker({
             className="btn sm primary"
             onClick={() => void autoFetchAndFillAll()}
             disabled={disabled || autoFillAllLoading}
-            title="自动获取模型列表, 并按推断一次性填入全部 5 个能力分类"
+            title="自动获取模型列表, 并按推断一次性填入全部 6 个能力分类"
           >
             <Sparkles size={12} />
             {autoFillAllLoading

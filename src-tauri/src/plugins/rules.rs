@@ -140,6 +140,8 @@ pub fn vm_short_name(vm: &VirtualModelName) -> &str {
         VirtualModelName::Multimodal => "multimodal",
         VirtualModelName::Speech => "speech",
         VirtualModelName::Embedding => "embedding",
+        VirtualModelName::Chat => "chat",
+        VirtualModelName::Image => "image",
         VirtualModelName::Custom(s) => s,
     }
 }
@@ -157,6 +159,8 @@ pub fn vm_from_short_name(s: &str) -> Option<VirtualModelName> {
         "multimodal" => Some(VirtualModelName::Multimodal),
         "speech" => Some(VirtualModelName::Speech),
         "embedding" => Some(VirtualModelName::Embedding),
+        "chat" => Some(VirtualModelName::Chat),
+        "image" => Some(VirtualModelName::Image),
         _ => None,
     }
 }

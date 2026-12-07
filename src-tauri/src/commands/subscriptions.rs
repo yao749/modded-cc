@@ -263,6 +263,9 @@ pub struct SubscriptionPatch {
     /// 包月 / 按量 (只影响计价插件的费用口径)
     #[serde(default)]
     pub billing: Option<crate::subscription::model::Billing>,
+    /// 路由分组: classic (默认) / pool. 前端切换池/经典订阅时强制写入。
+    #[serde(default)]
+    pub routing_group: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -698,6 +701,13 @@ pub async fn update_subscription(
             }
             if let Some(v) = conn.required_headers {
                 guard.row.required_headers = v;
+            }
+        }
+        // 路由分组: 只接受 "classic" | "pool", 空值 / 非法值静默忽略。
+        if let Some(rg) = patch.routing_group.as_deref() {
+            let rg = rg.trim();
+            if !rg.is_empty() && (rg == "classic" || rg == "pool") {
+                guard.row.routing_group = rg.into();
             }
         }
 

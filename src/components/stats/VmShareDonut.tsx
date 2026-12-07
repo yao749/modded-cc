@@ -20,6 +20,8 @@ export const VM_COLOR: Record<VirtualModelName, string> = {
   "model-multimodal": "var(--vm-multimodal)",
   "model-speech": "var(--vm-speech)",
   "model-embedding": "var(--vm-embedding)",
+  "model-chat": "var(--vm-chat)",
+  "model-image": "var(--vm-image)",
 };
 
 type Metric = "requests" | "tokens";

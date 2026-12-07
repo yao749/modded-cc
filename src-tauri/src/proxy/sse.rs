@@ -19,7 +19,7 @@ use reqwest::header::HeaderMap as ReqHeaderMap;
 use sqlx::SqlitePool;
 use tauri::AppHandle;
 use tokio::sync::{mpsc, RwLock};
-use tracing::warn;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 // Exercises the real HTTP decoder before this module's SSE parsing/rewriting.
@@ -183,6 +183,48 @@ pub fn stream_response(
         }
         let total_ms = start.elapsed().as_millis() as u64;
 
+        // 池能力模型「假成功」检测: 流正常结束 (无 error) 但全程没有任何内容块
+        // (text / thinking / tool_use 都算内容, 判定见 request_timing::has_content)。
+        // 额度耗尽的模型常这样 200 空回 —— 按额度耗尽处理: 状态机记 quota +
+        // 链内降序到链尾 (落库持久), 等用户在池编辑页排查后手动调整顺序复活。
+        let empty_content = !had_error && timing.first_content_ms().is_none();
+        if empty_content {
+            if let Some(cap) = vm_name.capability() {
+                let _ = state_machine::apply(
+                    &pool,
+                    &app,
+                    &event_log_tx,
+                    sub_rt.clone(),
+                    state_machine::Event::UpstreamSseError {
+                        is_quota_exhausted: true,
+                    },
+                )
+                .await;
+                match crate::subscription::store::demote_pool_model(
+                    &pool,
+                    subscription_id,
+                    cap.as_str(),
+                    &real_model,
+                )
+                .await
+                {
+                    Ok(new_priority) => info!(
+                        %subscription_id,
+                        model = %real_model,
+                        capability = cap.as_str(),
+                        new_priority,
+                        "empty-content stream: demoted pool chain model as quota-exhausted"
+                    ),
+                    Err(e) => warn!(
+                        %subscription_id,
+                        model = %real_model,
+                        error = %e,
+                        "failed to demote empty-content pool model"
+                    ),
+                }
+            }
+        }
+
         // 客户端断开走 client_tx send error 提前 return, 不会到此, 避免 ctrl+c 触发 transient
         if had_error {
             let _ = state_machine::apply(
@@ -202,6 +244,8 @@ pub fn stream_response(
                 "流式中断: {}",
                 error_text.as_deref().unwrap_or("upstream stream error")
             ))
+        } else if empty_content {
+            Some("空响应: 上游 200 但全程无内容, 已按额度耗尽降序".to_string())
         } else {
             None
         };
@@ -215,7 +259,7 @@ pub fn stream_response(
             real_model_name: real_model.clone(),
             response_model_name: response_model.clone(),
             is_streaming: true,
-            status: if had_error {
+            status: if had_error || empty_content {
                 RequestStatus::Error
             } else {
                 RequestStatus::Success

@@ -3,7 +3,7 @@ import { useProxyStatus, useRestartProxy, useSettings, useUpdateSettings } from 
 import { useT, type LanguagePref } from "@/i18n";
 import { webRestartWarning, webUrlAfterRestart } from "@/lib/proxyRestart";
 import { runtime } from "@/runtime";
-import type { ProxyMode, RestartProxyResult, UpdateSource } from "@/types";
+import type { ProxyMode, RestartProxyResult, TaskRoutingSettings, UpdateSource } from "@/types";
 import { errorText } from "@/lib/errorText";
 
 export function arraysEqual<T>(a: readonly T[], b: readonly T[]): boolean {
@@ -204,6 +204,10 @@ export function useSettingsForm() {
       await patch({ daily_summary_time: next });
     }
   }
+  // 任务路由整组替换: 卡片每次改动都基于 settings 缓存构造完整对象再 patch, 不留本地副本。
+  async function changeTaskRouting(next: TaskRoutingSettings) {
+    await patch({ task_routing: next });
+  }
 
   async function restartProxy() {
     // 保存失败已在 patch 里提示过, 这里只等它结束
@@ -286,6 +290,7 @@ export function useSettingsForm() {
     changeDesktopNotificationsEnabled,
     toggleDesktopNotificationEvent,
     changeDailySummaryTime,
+    changeTaskRouting,
   };
 }
 

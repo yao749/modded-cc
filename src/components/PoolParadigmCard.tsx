@@ -31,7 +31,7 @@ function setVmMode(
 const MODEL_POOLS_KEY = ["model-pools"] as const;
 
 /** 行的展示顺序: 主对话在最前 (最常查), 其余按模态从大到小。 */
-const CAP_ORDER: CapabilityCategory[] = ["llm", "vision", "multimodal", "speech", "embedding"];
+const CAP_ORDER: CapabilityCategory[] = ["llm", "chat", "vision", "multimodal", "speech", "embedding", "image"];
 
 interface ChainRow {
   capability: CapabilityCategory;

@@ -18,12 +18,12 @@ import { VIRTUAL_MODELS_KEY } from "@/hooks/useVirtualModels";
 import { useT } from "@/i18n";
 import { CAPABILITY_LABEL, type CapabilityCategory, type ModelInfo, type ModelPoolEntry, type SubscriptionDto } from "@/types";
 
-const CAPABILITIES: CapabilityCategory[] = ["vision", "llm", "multimodal", "speech", "embedding"];
+const CAPABILITIES: CapabilityCategory[] = ["vision", "llm", "chat", "multimodal", "speech", "embedding", "image"];
 
 export const MODEL_POOLS_KEY = ["model-pools"] as const;
 
 /**
- * 能力分类池总览: 行 = 订阅, 列 = 5 个能力。
+ * 能力分类池总览: 行 = 订阅, 列 = 6 个能力。
  * 单元格显示该订阅在该能力下的优先级链 (按 priority 升序), 点击打开编辑器。
  * 池配置全部收敛到这里, 订阅编辑页不再出现池区块。
  * 「添加订阅」在本页自洽完成创建 (创建完回流到本页并打开编辑器)。
@@ -36,7 +36,7 @@ export function PoolPage() {
   const queryClient = useQueryClient();
   const pools = useQuery({ queryKey: MODEL_POOLS_KEY, queryFn: () => api.listModelPools() });
 
-  // 池订阅的全局顺序 (等价于 5 个能力模型绑定顺序的合并)
+  // 池订阅的全局顺序 (等价于 6 个能力模型绑定顺序的合并)
   const orderQuery = useQuery({
     queryKey: ["pool-sub-order"],
     queryFn: () => api.listPoolSubscriptionOrder(),
@@ -338,7 +338,7 @@ export function PoolPage() {
         </DialogContent>
       </Dialog>
 
-      {/* 订阅顺序: 全局统一 (5 个能力池共用), 多种按钮调整 */}
+      {/* 订阅顺序: 全局统一 (6 个能力池共用), 多种按钮调整 */}
       <div className="page-header" style={{ marginTop: 24 }}>
         <h2>{t("pool.order.title")}</h2>
         <div className="subtitle">{t("pool.order.subtitle")}</div>

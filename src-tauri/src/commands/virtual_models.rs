@@ -264,12 +264,14 @@ pub async fn list_pool_subscription_order(state: State<'_, AppState>) -> AppResu
 }
 
 /// 读全局顺序时优先参考的能力模型: 主对话最常用, 放第一位最贴近直觉。
-const POOL_ORDER_READ_ORDER: [VirtualModelName; 5] = [
+const POOL_ORDER_READ_ORDER: [VirtualModelName; 7] = [
     VirtualModelName::Llm,
+    VirtualModelName::Chat,
     VirtualModelName::Vision,
     VirtualModelName::Multimodal,
     VirtualModelName::Speech,
     VirtualModelName::Embedding,
+    VirtualModelName::Image,
 ];
 
 /// 按给定的全局顺序重排所有能力池模型的订阅绑定 (只改顺序, 不改成员集)。
