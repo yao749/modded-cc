@@ -1,3 +1,8 @@
+> ## ⚠️ 本项目已永久停止维护
+>
+> 官方 cc-router 已内置本魔改版的功能，本仓库自 2026-12-31 起永久停止更新，不再接受 Issue 和 PR。代码仅供学习参考，请直接使用官方项目：https://github.com/finch-xu/cc-router
+
+---
 <p align="center">
   <img src="assets/icon.png" alt="cc-router logo" width="160" height="160" />
 </p>

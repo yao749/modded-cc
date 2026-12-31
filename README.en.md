@@ -1,3 +1,8 @@
+> ## ⚠️ This repository is no longer maintained
+>
+> The official cc-router now includes the features of this modded edition. This project has been permanently discontinued as of 2026-12-31. Issues and pull requests are no longer accepted. The code is kept for reference only — please use the official project instead: https://github.com/finch-xu/cc-router
+
+---
 <p align="center">
   <img src="assets/icon.png" alt="cc-router logo" width="160" height="160" />
 </p>

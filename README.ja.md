@@ -1,3 +1,8 @@
+> ## ⚠️ 本リポジトリはメンテナンスを終了しました
+>
+> 公式の cc-router に本改造版の機能が搭載されました。本プロジェクトは 2026-12-31 をもって永久に更新を停止しました。Issue や Pull Request は受け付けていません。コードは参考用としてのみ公開しています。公式プロジェクトをご利用ください：https://github.com/finch-xu/cc-router
+
+---
 <p align="center">
   <img src="assets/icon.png" alt="cc-router logo" width="160" height="160" />
 </p>
